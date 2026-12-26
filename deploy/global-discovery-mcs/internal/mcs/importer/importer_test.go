@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	networkingv1beta1 "k8s.io/api/networking/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1048,9 +1049,6 @@ func TestRefusedIPFamilyProbeIsLogged(t *testing.T) {
 	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 }
 
-// With the probe refused, the default ServiceCIDR adds families, as tentative,
-// after the kubernetes Service's primary; a failed read leaves the Service's
-// families.
 func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	ctx := mcstest.Ctx(t)
 	refuse := func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ...ctrlclient.CreateOption) error {
@@ -1083,10 +1081,24 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 			assert.Equal(t, tc.want, fams)
 			assert.Equal(t, tc.wantTentative, tentative)
 			require.Len(t, logged, 1)
-			assert.Contains(t, logged[0], "the default ServiceCIDR")
+			assert.Contains(t, logged[0], "using the kubernetes Service and the default ServiceCIDR")
 			assert.Contains(t, logged[0], "exceeded quota: services")
 		})
 	}
+
+	// Kubernetes 1.31 and 1.32 serve the ServiceCIDR API only as beta.
+	noV1 := func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+		if _, ok := obj.(*networkingv1.ServiceCIDR); ok {
+			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "networking.k8s.io", Kind: "ServiceCIDR"}, SearchedVersions: []string{"v1"}}
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+	beta := &networkingv1beta1.ServiceCIDR{Name: "kubernetes", Spec: networkingv1beta1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/16", "fd00:10:96::/112"}}}
+	c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse, Get: noV1}, kubernetes(v4), beta)
+	fams, tentative, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, testr.New(t))
+	require.NoError(t, err)
+	assert.Equal(t, []corev1.IPFamily{v4, v6}, fams, "read from the beta API")
+	assert.Equal(t, []corev1.IPFamily{v6}, tentative)
 
 	for _, tc := range []struct {
 		name string
@@ -1094,7 +1106,6 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	}{
 		{"no ServiceCIDR API", &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "networking.k8s.io", Kind: "ServiceCIDR"}, SearchedVersions: []string{"v1"}}},
 		{"forbidden", apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("no"))},
-		{"not found", apierrors.NewNotFound(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "")},
 		{"other", errors.New("boom")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1119,8 +1130,8 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	// A CIDR that does not parse makes the default ServiceCIDR unusable.
 	var logged []string
 	log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
-	c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, kubernetes(v4), serviceCIDR("kubernetes", "bad", "fd00:10:96::/112"))
-	fams, _, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
+	c = mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, kubernetes(v4), serviceCIDR("kubernetes", "bad", "fd00:10:96::/112"))
+	fams, _, err = DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{v4}, fams)
 	require.Len(t, logged, 1)

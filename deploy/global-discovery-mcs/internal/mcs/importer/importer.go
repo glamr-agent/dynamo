@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -39,9 +38,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	networkingv1beta1 "k8s.io/api/networking/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	utilnet "k8s.io/utils/net"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	mcsv1beta1 "sigs.k8s.io/mcs-api/pkg/apis/v1beta1"
@@ -503,7 +505,7 @@ func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespace
 		return fams, tentative, nil
 	}
 	log.Error(errors.Join(append(errs, cidrErr)...), "The API server refused the dry-run probe for the cluster's IP families in every namespace "+
-		"and the default ServiceCIDR could not be read (it needs Kubernetes 1.33 and the get permission); "+
+		"and the default ServiceCIDR could not be read (it needs Kubernetes 1.33, or the beta API on 1.31 or 1.32, and the get permission); "+
 		"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
 		"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
 		"families", fams)
@@ -553,21 +555,31 @@ func kubernetesServiceIPFamilies(ctx context.Context, reader ctrlclient.Reader) 
 }
 
 // serviceCIDRIPFamilies returns the default ServiceCIDR's families in CIDR order; ClusterIPs
-// come only from its families, so added ServiceCIDRs are skipped. Needs Kubernetes 1.33+.
+// come only from its families, so added ServiceCIDRs are skipped. Needs Kubernetes 1.33+, or
+// 1.31 or 1.32 with the beta API enabled.
 func serviceCIDRIPFamilies(ctx context.Context, reader ctrlclient.Reader) ([]corev1.IPFamily, error) {
+	key := types.NamespacedName{Name: "kubernetes"}
 	var sc networkingv1.ServiceCIDR
-	if err := reader.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &sc); err != nil {
+	err := reader.Get(ctx, key, &sc)
+	cidrs := sc.Spec.CIDRs
+	if meta.IsNoMatchError(err) {
+		var beta networkingv1beta1.ServiceCIDR
+		err = reader.Get(ctx, key, &beta)
+		cidrs = beta.Spec.CIDRs
+	}
+	if err != nil {
 		return nil, fmt.Errorf("read the kubernetes ServiceCIDR: %w", err)
 	}
 	var fams []corev1.IPFamily
-	for _, cidr := range sc.Spec.CIDRs {
-		prefix, err := netip.ParsePrefix(cidr)
-		if err != nil {
-			return nil, fmt.Errorf("the kubernetes ServiceCIDR: %w", err)
-		}
-		f := corev1.IPv4Protocol
-		if !prefix.Addr().Is4() {
+	for _, cidr := range cidrs {
+		var f corev1.IPFamily
+		switch utilnet.IPFamilyOfCIDRString(cidr) {
+		case utilnet.IPv4:
+			f = corev1.IPv4Protocol
+		case utilnet.IPv6:
 			f = corev1.IPv6Protocol
+		default:
+			return nil, fmt.Errorf("the kubernetes ServiceCIDR lists %q, which is not a CIDR", cidr)
 		}
 		if !slices.Contains(fams, f) {
 			fams = append(fams, f)
