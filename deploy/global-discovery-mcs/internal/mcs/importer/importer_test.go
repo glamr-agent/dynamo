@@ -990,10 +990,12 @@ func TestDetectClusterIPFamilies(t *testing.T) {
 	// The API server answers a dry-run create with every family it has; the
 	// first namespace that allows it is used.
 	var dryRuns []string
-	var lists int
-	answering := mcstest.FakeClientWith(t, interceptor.Funcs{List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-		lists++
-		return c.List(ctx, list, opts...)
+	var cidrGets int
+	answering := mcstest.FakeClientWith(t, interceptor.Funcs{Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+		if _, ok := obj.(*networkingv1.ServiceCIDR); ok {
+			cidrGets++
+		}
+		return c.Get(ctx, key, obj, opts...)
 	}, Create: func(_ context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
 		dryRuns = append(dryRuns, obj.GetNamespace())
 		co := &ctrlclient.CreateOptions{}
@@ -1012,7 +1014,7 @@ func TestDetectClusterIPFamilies(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{corev1.IPv6Protocol, corev1.IPv4Protocol}, fams, "the dry run wins over the kubernetes Service")
 	assert.Equal(t, []string{"denied", "llm"}, dryRuns)
-	assert.Zero(t, lists, "a successful probe reads no ServiceCIDR")
+	assert.Zero(t, cidrGets, "a successful probe reads no ServiceCIDR")
 }
 
 // A dry-run probe refused in every namespace, for example by a used-up
@@ -1042,10 +1044,10 @@ func TestRefusedIPFamilyProbeIsLogged(t *testing.T) {
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "refused the dry-run probe")
 	assert.Contains(t, logged[0], "exceeded quota: services")
-	assert.Contains(t, logged[0], "ServiceCIDRs could not be read")
+	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 }
 
-// With the probe refused, the cluster's ServiceCIDRs add the families the
+// With the probe refused, the default ServiceCIDR adds the families the
 // kubernetes Service does not list, after its primary family. A ServiceCIDR
 // read that fails leaves the kubernetes Service's families.
 func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
@@ -1067,7 +1069,7 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	}{
 		{"IPv4 primary", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v4, v6}},
 		{"IPv6 primary", []ctrlclient.Object{kubernetes(v6), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v6, v4}},
-		{"secondary in an added ServiceCIDR", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16"), serviceCIDR("extra-v6", "fd00:10:97::/112")}, []corev1.IPFamily{v4, v6}},
+		{"added ServiceCIDR ignored", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16"), serviceCIDR("extra-v6", "fd00:10:97::/112")}, []corev1.IPFamily{v4}},
 		{"no kubernetes Service", []ctrlclient.Object{serviceCIDR("a-extra", "10.97.0.0/16"), serviceCIDR("kubernetes", "fd00:10:96::/112", "10.96.0.0/16")}, []corev1.IPFamily{v6, v4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1078,7 +1080,7 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, fams)
 			require.Len(t, logged, 1)
-			assert.Contains(t, logged[0], "the cluster's ServiceCIDRs")
+			assert.Contains(t, logged[0], "the default ServiceCIDR")
 			assert.Contains(t, logged[0], "exceeded quota: services")
 		})
 	}
@@ -1095,23 +1097,30 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logged []string
 			log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
-			c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse, List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
-				return tc.err
+			c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse, Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				if _, ok := obj.(*networkingv1.ServiceCIDR); ok {
+					return tc.err
+				}
+				return c.Get(ctx, key, obj, opts...)
 			}}, kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112"))
 			fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 			require.NoError(t, err)
 			assert.Equal(t, []corev1.IPFamily{v4}, fams)
 			require.Len(t, logged, 1)
 			assert.Contains(t, logged[0], "exceeded quota: services")
-			assert.Contains(t, logged[0], "ServiceCIDRs could not be read")
+			assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 		})
 	}
 
-	// A CIDR that does not parse makes the ServiceCIDRs unusable.
-	c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "bad"))
-	fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, testr.New(t))
+	// A CIDR that does not parse makes the default ServiceCIDR unusable.
+	var logged []string
+	log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+	c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, kubernetes(v4), serviceCIDR("kubernetes", "bad", "fd00:10:96::/112"))
+	fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{v4}, fams)
+	require.Len(t, logged, 1)
+	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 }
 
 func TestUnchangedImportsAreNotReapplied(t *testing.T) {

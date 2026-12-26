@@ -30,13 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	mcsv1beta1 "sigs.k8s.io/mcs-api/pkg/apis/v1beta1"
 
@@ -521,17 +519,6 @@ func TestDualStackImportingCluster(t *testing.T) {
 			var services corev1.ServiceList
 			require.NoError(t, c.List(ctx, &services, ctrlclient.InNamespace("default")))
 			assert.Len(t, services.Items, 1, "the dry run stores nothing")
-
-			// This API server predates the ServiceCIDR API, so a refused probe
-			// still gives the primary family alone and no error.
-			wc, err := ctrlclient.NewWithWatch(cfg, ctrlclient.Options{})
-			require.NoError(t, err)
-			refusing := interceptor.NewClient(wc, interceptor.Funcs{Create: func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ...ctrlclient.CreateOption) error {
-				return apierrors.NewForbidden(schema.GroupResource{Resource: "services"}, "probe", fmt.Errorf("refused"))
-			}})
-			refused, err := importer.DetectClusterIPFamilies(ctx, refusing, nil, mcstest.ClusterSet, testr.New(t))
-			require.NoError(t, err)
-			assert.Equal(t, tt.want[:1], refused)
 
 			imp := &mcsv1.ServiceImport{
 				Namespace: "default", Name: "web", Type: mcsv1.ServiceType_SERVICE_TYPE_CLUSTER_SET_IP,

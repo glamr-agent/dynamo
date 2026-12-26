@@ -422,8 +422,8 @@ func (i *Importer) SweepUnwatched(ctx context.Context) error {
 // Services admit it too. If the probe is refused everywhere, it reads the
 // kubernetes Service of the default namespace, which lists only the primary
 // family on a dual-stack cluster, and then adds the other families of the
-// cluster's ServiceCIDRs (Kubernetes 1.33 and later). A failed ServiceCIDR
-// read is only logged, so the result is then the kubernetes Service's.
+// default ServiceCIDR (Kubernetes 1.33 and later). A failed ServiceCIDR read is
+// only logged, so the result is then the kubernetes Service's.
 func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) ([]corev1.IPFamily, error) {
 	var errs []error
 	for _, ns := range append(slices.Clone(namespaces), metav1NamespaceDefault) {
@@ -453,12 +453,12 @@ func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespace
 	}
 	if cidrErr == nil {
 		log.Info("The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
-			"using the kubernetes Service and the cluster's ServiceCIDRs",
+			"using the kubernetes Service and the default ServiceCIDR",
 			"error", errors.Join(errs...).Error(), "families", fams)
 		return fams, nil
 	}
 	log.Error(errors.Join(append(errs, cidrErr)...), "The API server refused the dry-run probe for the cluster's IP families in every namespace "+
-		"and the ServiceCIDRs could not be read (they need Kubernetes 1.33 and the list permission); "+
+		"and the default ServiceCIDR could not be read (it needs Kubernetes 1.33 and the get permission); "+
 		"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
 		"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
 		"families", fams)
@@ -507,42 +507,33 @@ func kubernetesServiceIPFamilies(ctx context.Context, reader ctrlclient.Reader) 
 	return fams, nil
 }
 
-// serviceCIDRIPFamilies returns the families of the cluster's ServiceCIDRs,
-// those of the default ServiceCIDR (named kubernetes, its CIDRs in the order of
-// --service-cluster-ip-range) first. Kubernetes before 1.33 has no
-// ServiceCIDR API, so the List fails there.
+// serviceCIDRIPFamilies returns the families of the default ServiceCIDR, in
+// the order of its CIDRs. kube-apiserver creates it, named kubernetes, from
+// --service-cluster-ip-range and allocates ClusterIPs only of those families;
+// an added ServiceCIDR of another family is never allocated from, so the
+// others are not read. Kubernetes before 1.33 has no ServiceCIDR API, so the
+// Get fails there.
 func serviceCIDRIPFamilies(ctx context.Context, reader ctrlclient.Reader) ([]corev1.IPFamily, error) {
-	var list networkingv1.ServiceCIDRList
-	if err := reader.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list the ServiceCIDRs: %w", err)
+	var sc networkingv1.ServiceCIDR
+	if err := reader.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &sc); err != nil {
+		return nil, fmt.Errorf("read the kubernetes ServiceCIDR: %w", err)
 	}
-	slices.SortStableFunc(list.Items, func(a, b networkingv1.ServiceCIDR) int {
-		switch {
-		case a.Name == "kubernetes":
-			return -1
-		case b.Name == "kubernetes":
-			return 1
-		}
-		return 0
-	})
 	var fams []corev1.IPFamily
-	for _, sc := range list.Items {
-		for _, cidr := range sc.Spec.CIDRs {
-			prefix, err := netip.ParsePrefix(cidr)
-			if err != nil {
-				return nil, fmt.Errorf("ServiceCIDR %s: %w", sc.Name, err)
-			}
-			f := corev1.IPv4Protocol
-			if !prefix.Addr().Is4() {
-				f = corev1.IPv6Protocol
-			}
-			if !slices.Contains(fams, f) {
-				fams = append(fams, f)
-			}
+	for _, cidr := range sc.Spec.CIDRs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return nil, fmt.Errorf("the kubernetes ServiceCIDR: %w", err)
+		}
+		f := corev1.IPv4Protocol
+		if !prefix.Addr().Is4() {
+			f = corev1.IPv6Protocol
+		}
+		if !slices.Contains(fams, f) {
+			fams = append(fams, f)
 		}
 	}
 	if len(fams) == 0 {
-		return nil, errors.New("no ServiceCIDR lists a CIDR")
+		return nil, errors.New("the kubernetes ServiceCIDR lists no CIDR")
 	}
 	return fams, nil
 }

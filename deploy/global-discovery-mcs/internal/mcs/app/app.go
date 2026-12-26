@@ -72,7 +72,8 @@ type App struct {
 	Resyncer *export.Resyncer
 	Importer *importer.Importer
 	// ClusterIPFamilies are the IP families of this cluster's Service
-	// network, from the kubernetes Service; nil when unknown.
+	// network, primary first, from importer.DetectClusterIPFamilies; nil
+	// when unknown.
 	ClusterIPFamilies []corev1.IPFamily
 
 	connected atomic.Bool
