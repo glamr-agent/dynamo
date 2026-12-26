@@ -506,9 +506,10 @@ impl<'a> DispatchHead<'a> {
         self.eligible.is_none_or(|is_eligible| is_eligible(worker))
     }
 
-    /// Whether the request limits its own ranks: an allow-list, hard routing constraints, or
-    /// an available set narrowed for it. When false, [`Self::is_eligible`] refuses only the
-    /// ranks the router makes unavailable to every request, so a gate may answer a question
+    /// Whether the head may use fewer ranks than the configured workers offer: the request
+    /// has an allow-list, hard routing constraints or an available set narrowed for it, or
+    /// the router's available workers leave out a configured worker. When false,
+    /// [`Self::is_eligible`] accepts every configured rank, so a gate may answer a question
     /// about the whole pool without asking it rank by rank.
     pub fn is_restricted(&self) -> bool {
         self.restricted

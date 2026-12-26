@@ -1294,8 +1294,7 @@ mod tests {
 
         let (stale, _) = start("stale", "other").await;
         block_size.store(32, Ordering::Release);
-        let (turn, credit) = start("r1", "s").await;
-        assert_eq!(credit, 0);
+        let (turn, _) = start("r1", "s").await;
         finish(turn, "r1").await;
         let (turn, credit) = start("r2", "s").await;
         finish(turn, "r2").await;

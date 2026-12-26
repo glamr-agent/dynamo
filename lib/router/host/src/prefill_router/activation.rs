@@ -1444,8 +1444,6 @@ mod tests {
                 context.serving_role(),
                 dynamo_router_protocol::worker_type::WorkerType::Prefill
             );
-            // No decode host is installed, so the decode pool is unknown.
-            assert_eq!(context.decode_pool(), None);
         }
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),

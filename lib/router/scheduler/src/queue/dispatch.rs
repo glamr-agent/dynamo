@@ -53,8 +53,8 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
     }
 
     /// Whether the request limits its own ranks beyond the available workers every request
-    /// shares: what `DispatchHead::is_restricted` reports.
-    fn is_restricted(&self) -> bool {
+    /// shares.
+    fn limits_its_ranks(&self) -> bool {
         let request = &self.queued.request;
         request.allowed_worker_ids.is_some()
             || request.routing_constraints.has_hard_constraints()
@@ -143,6 +143,9 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     full_ranks: RefCell<&'a mut FullRankCounts>,
     /// Whether this pass has recorded `full_ranks` yet.
     full_ranks_fresh: Cell<bool>,
+    /// Whether the available workers leave out a configured worker, read at most once per
+    /// pass.
+    available_narrowed: OnceCell<bool>,
     /// Per class, the room answer its unconstrained heads share; all None as the pass starts.
     class_room: &'a [Cell<Option<bool>>],
     decay_now: Instant,
@@ -161,6 +164,23 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
             }
         }
         self.full_ranks.borrow()
+    }
+
+    /// What `DispatchHead::is_restricted` reports: the head may use fewer ranks than the
+    /// configured ones, because of its own limits or because the available workers leave
+    /// out a configured worker. A gate's pool-wide answers count every configured worker.
+    fn is_restricted(&self, head: &HeadRanks<'_, C>) -> bool {
+        head.limits_its_ranks()
+            || *self.available_narrowed.get_or_init(|| {
+                self.eligibility
+                    .available_workers(None)
+                    .is_some_and(|available| {
+                        self.workers
+                            .borrow()
+                            .keys()
+                            .any(|worker| !available.contains(worker))
+                    })
+            })
     }
 
     fn is_overloaded(&self, head: &HeadRanks<'_, C>, worker: WorkerWithDpRank) -> bool {
@@ -240,7 +260,7 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
                 queued,
                 &|worker| head.is_eligible(worker),
                 &|worker| self.is_overloaded(&head, worker),
-                head.is_restricted(),
+                self.is_restricted(&head),
                 self.gate_recheck_at,
             ) {
                 return LaneCheck::Blocked(BlockReason::Gate);
@@ -384,6 +404,7 @@ impl<
             reject: self.reject_thresholds.as_ref(),
             full_ranks: RefCell::new(&mut self.gate_full_ranks),
             full_ranks_fresh: Cell::new(false),
+            available_narrowed: OnceCell::new(),
             class_room: Cell::from_mut(&mut self.class_room[..]).as_slice_of_cells(),
             decay_now,
         };

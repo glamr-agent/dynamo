@@ -147,7 +147,8 @@ pub(crate) trait HeadRanks {
         false
     }
 
-    /// Whether the head limits its own ranks, so a pool-wide answer is not its answer.
+    /// Whether the head may use fewer ranks than the live ones, by its own limits or the
+    /// router's availability, so a pool-wide answer is not its answer.
     fn is_restricted(&self) -> bool {
         true
     }

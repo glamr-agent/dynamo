@@ -3499,6 +3499,25 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
         assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
 
+        // Hard routing constraints alone restrict the head.
+        prepared_queue.cfg_tx.send_modify(|configs| {
+            configs.get_mut(&1).unwrap().taints = HashSet::from(["t".to_string()]);
+        });
+        let (mut request, rx) = make_request("tainted", 16);
+        request.routing_constraints.required_taints = HashSet::from(["t".to_string()]);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+
+        // A head without limits of its own is restricted while the router reports a
+        // configured worker unavailable, so a pool-wide answer is not its answer.
+        *prepared_queue.available.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
+        let (request, rx) = make_request("narrowed", 16);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+        *prepared_queue.available.lock().unwrap() = None;
+
         // The gate's target is overloaded, and the gate is told so. Selection would pick
         // worker 0, whose room the gate did not check, so the head waits.
         *prepared_queue.overloaded.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
