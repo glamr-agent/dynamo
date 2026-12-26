@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -417,9 +419,11 @@ func (i *Importer) SweepUnwatched(ctx context.Context) error {
 // namespaces (then default) where that is allowed; the API server fills in
 // every family it has and stores nothing. The probe carries the labels of a
 // derived Service of clusterset, so admission policies that admit derived
-// Services admit it too. It falls back to the kubernetes Service of the
-// default namespace, which lists only the primary family on a dual-stack
-// cluster, and logs why the probe was refused.
+// Services admit it too. If the probe is refused everywhere, it reads the
+// kubernetes Service of the default namespace, which lists only the primary
+// family on a dual-stack cluster, and then adds the other families of the
+// cluster's ServiceCIDRs (Kubernetes 1.33 and later). A failed ServiceCIDR
+// read is only logged, so the result is then the kubernetes Service's.
 func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) ([]corev1.IPFamily, error) {
 	var errs []error
 	for _, ns := range append(slices.Clone(namespaces), metav1NamespaceDefault) {
@@ -435,12 +439,29 @@ func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespace
 	if err != nil {
 		return nil, errors.Join(append(errs, err)...)
 	}
-	if len(errs) > 0 {
-		log.Error(errors.Join(errs...), "The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
-			"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
-			"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
-			"families", fams)
+	cidrFams, cidrErr := serviceCIDRIPFamilies(ctx, c)
+	if cidrErr == nil {
+		// The kubernetes Service fixes the primary family when it has one.
+		for _, f := range cidrFams {
+			if !slices.Contains(fams, f) {
+				fams = append(fams, f)
+			}
+		}
 	}
+	if len(errs) == 0 {
+		return fams, nil
+	}
+	if cidrErr == nil {
+		log.Info("The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
+			"using the kubernetes Service and the cluster's ServiceCIDRs",
+			"error", errors.Join(errs...).Error(), "families", fams)
+		return fams, nil
+	}
+	log.Error(errors.Join(append(errs, cidrErr)...), "The API server refused the dry-run probe for the cluster's IP families in every namespace "+
+		"and the ServiceCIDRs could not be read (they need Kubernetes 1.33 and the list permission); "+
+		"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
+		"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
+		"families", fams)
 	return fams, nil
 }
 
@@ -482,6 +503,46 @@ func kubernetesServiceIPFamilies(ctx context.Context, reader ctrlclient.Reader) 
 		default:
 			fams = append(fams, corev1.IPv6Protocol)
 		}
+	}
+	return fams, nil
+}
+
+// serviceCIDRIPFamilies returns the families of the cluster's ServiceCIDRs,
+// those of the default ServiceCIDR (named kubernetes, its CIDRs in the order of
+// --service-cluster-ip-range) first. Kubernetes before 1.33 has no
+// ServiceCIDR API, so the List fails there.
+func serviceCIDRIPFamilies(ctx context.Context, reader ctrlclient.Reader) ([]corev1.IPFamily, error) {
+	var list networkingv1.ServiceCIDRList
+	if err := reader.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list the ServiceCIDRs: %w", err)
+	}
+	slices.SortStableFunc(list.Items, func(a, b networkingv1.ServiceCIDR) int {
+		switch {
+		case a.Name == "kubernetes":
+			return -1
+		case b.Name == "kubernetes":
+			return 1
+		}
+		return 0
+	})
+	var fams []corev1.IPFamily
+	for _, sc := range list.Items {
+		for _, cidr := range sc.Spec.CIDRs {
+			prefix, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return nil, fmt.Errorf("ServiceCIDR %s: %w", sc.Name, err)
+			}
+			f := corev1.IPv4Protocol
+			if !prefix.Addr().Is4() {
+				f = corev1.IPv6Protocol
+			}
+			if !slices.Contains(fams, f) {
+				fams = append(fams, f)
+			}
+		}
+	}
+	if len(fams) == 0 {
+		return nil, errors.New("no ServiceCIDR lists a CIDR")
 	}
 	return fams, nil
 }

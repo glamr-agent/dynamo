@@ -55,6 +55,7 @@ const EventApplyFailed = "ApplyFailed"
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=servicecidrs,verbs=get;list
 
 // SetupWithManager registers the import controller: the importer's channel,
 // Namespace creations and deletions (pending imports and recreated
