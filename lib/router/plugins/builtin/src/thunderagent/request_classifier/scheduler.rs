@@ -441,18 +441,28 @@ impl<M> State<M> {
         // Most held heads are refused here, from one cached number, without a rank walk.
         let may_fit = pinned_worker.is_some()
             || required <= self.largest_room(capacities, use_resume_ceiling);
-        if may_fit
-            && self.decode_pool_fits(required, capacities, ceiling)
-            && let Some(worker) = self.fit_worker(
-                required,
-                pinned_worker,
-                capacities,
-                ceiling,
-                &self.normal_usage,
-                eligible,
-            )
-        {
-            return go(Some(worker));
+        if may_fit && self.decode_pool_fits(required, capacities, ceiling) {
+            let fit = |allowed: &dyn Fn(WorkerWithDpRank) -> bool| {
+                self.fit_worker(
+                    required,
+                    pinned_worker,
+                    capacities,
+                    ceiling,
+                    &self.normal_usage,
+                    allowed,
+                )
+            };
+            // A forced head prefers a rank the router takes now, as `forced_target` does, so
+            // forcing does not leave it waiting on a rank refused for load.
+            let fitted = if forced {
+                fit(&|worker| eligible(worker) && !ranks.is_overloaded(worker))
+                    .or_else(|| fit(eligible))
+            } else {
+                fit(eligible)
+            };
+            if let Some(worker) = fitted {
+                return go(Some(worker));
+            }
         }
         if pinned_worker.is_none() && ranks.is_restricted() && !self.sizes_a_rank(capacities, ranks)
         {
@@ -1520,7 +1530,6 @@ mod tests {
         WorkerWithDpRank::new(id, 0)
     }
 
-    /// Every rank is eligible.
     fn any(_: WorkerWithDpRank) -> bool {
         true
     }
@@ -1719,6 +1728,20 @@ mod tests {
         );
         assert_eq!(
             state.check("c1", &caps, forced, &Refusing(&[1, 2, 3])),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        // So does a forced head that fits; an unforced one keeps its best fit and waits there.
+        register(&mut state, "d1", "d", 100, now);
+        assert_eq!(
+            state.check("d1", &caps, now, &Refusing(&[2])),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        assert_eq!(
+            state.check("d1", &caps, forced, &Refusing(&[2])),
+            DispatchDecision::go(Some(worker(3)))
+        );
+        assert_eq!(
+            state.check("d1", &caps, forced, &Refusing(&[1, 2, 3])),
             DispatchDecision::go(Some(worker(2)))
         );
     }

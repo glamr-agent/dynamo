@@ -262,7 +262,6 @@ impl QueueEligibility {
         }
     }
 
-    /// The host's overloaded workers now.
     fn overloaded_workers(&self) -> Option<Arc<HashSet<WorkerId>>> {
         self.overloaded.as_ref().and_then(|provider| provider())
     }
@@ -3505,6 +3504,13 @@ mod tests {
         });
         let (mut request, rx) = make_request("tainted", 16);
         request.routing_constraints.required_taints = HashSet::from(["t".to_string()]);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+
+        // A pin restricts the head to the pinned rank.
+        let (mut request, rx) = make_request("pinned", 16);
+        request.pinned_worker = Some(b);
         prepared_queue.queue.enqueue(request).await;
         assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
         assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));

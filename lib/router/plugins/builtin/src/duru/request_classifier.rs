@@ -62,7 +62,9 @@ impl RequestMeta {
     /// costs one lookup per block, so the answer is kept until the session's history changes.
     fn prefix_credit(&self, session: &str, history: &SessionBlockHistory) -> usize {
         if self.block_size != history.block_size() {
-            // Classified before the worker pool changed block size: its hashes match nothing.
+            // Classified before the worker pool changed block size: its hashes match nothing,
+            // and the first output is priced from the credit kept here.
+            self.standalone_cached_tokens.set(0);
             return 0;
         }
         let version = history.blocks_version(session);
@@ -1201,6 +1203,24 @@ mod tests {
         assert_eq!(block_size_replacement(32).await, (32, 0));
         // A turn chunked at 64 that ends after the switch records nothing into the history.
         assert_eq!(block_size_replacement(128).await, (63, 0));
+    }
+
+    #[test]
+    fn a_turn_chunked_at_a_replaced_block_size_keeps_no_prefix_credit() {
+        let meta = RequestMeta {
+            root_id: "s".into(),
+            block_size: 64,
+            prompt_tokens: 64,
+            routing_tokens: 64,
+            prompt_hashes: vec![1],
+            standalone_cached_tokens: Cell::new(63),
+            credit_version: Cell::new(0),
+            accounted_tokens: Cell::new((0, 0)),
+        };
+        let history = SessionBlockHistory::new(1024, 32);
+        assert_eq!(meta.prefix_credit("s", &history), 0);
+        // First-output pricing reads the kept credit.
+        assert_eq!(meta.standalone_cached_tokens.get(), 0);
     }
 
     /// Runs turns of one session across a prefill pool replacement from 64-token blocks to

@@ -56,7 +56,8 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
     /// shares.
     fn limits_its_ranks(&self) -> bool {
         let request = &self.queued.request;
-        request.allowed_worker_ids.is_some()
+        request.pinned_worker.is_some()
+            || request.allowed_worker_ids.is_some()
             || request.routing_constraints.has_hard_constraints()
             || self.queued.eligibility_refresh.is_some()
     }
@@ -64,12 +65,13 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
     /// Whether selection may place the head on `worker`, its load aside.
     // Borrowed per rank, not across the gate's call: its capacity provider may read this watch.
     fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
-        self.queued
-            .request
-            .eligibility()
-            .with_available_workers(self.available())
-            .validate_worker_rank(&self.workers.borrow(), worker)
-            .is_ok()
+        let request = &self.queued.request;
+        request.pinned_worker.is_none_or(|pinned| pinned == worker)
+            && request
+                .eligibility()
+                .with_available_workers(self.available())
+                .validate_worker_rank(&self.workers.borrow(), worker)
+                .is_ok()
     }
 
     /// Whether `host_capacity` would refuse `worker` as the head's gate target now: the rule

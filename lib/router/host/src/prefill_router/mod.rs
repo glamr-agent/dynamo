@@ -681,17 +681,19 @@ impl PrefillRouter {
         self.conditional_disagg_policy.is_enabled()
     }
 
+    /// Lets the prefill request classifier read the decode pool `routing_host` routes to,
+    /// when it is KV-routed. The first host set stays.
+    pub fn set_classifier_decode_pool(&self, routing_host: &RoutingHost) {
+        if let Some(router) = routing_host.kv_router_if_enabled() {
+            let _ = self
+                .classifier_decode_pool
+                .set((router.workers_with_configs.clone(), router.block_size()));
+        }
+    }
+
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
-        let decode_pool = routing_host
-            .kv_router_if_enabled()
-            .map(|router| (router.workers_with_configs.clone(), router.block_size()));
         match self.decode_routing_host.set(routing_host) {
-            Ok(()) => {
-                if let Some(decode_pool) = decode_pool {
-                    let _ = self.classifier_decode_pool.set(decode_pool);
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(routing_host)
                 if self
                     .decode_routing_host
@@ -1958,7 +1960,7 @@ mod tests {
         );
         let router = active_conditional_router();
         assert_eq!(decode_pool_capacity(&router.classifier_decode_pool), None);
-        router.set_decode_routing_host(host).unwrap();
+        router.set_classifier_decode_pool(&host);
         assert_eq!(
             decode_pool_capacity(&router.classifier_decode_pool),
             Some(dynamo_admission::DecodePoolCapacity::new(3, 2 * 100 * 16))

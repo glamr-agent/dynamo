@@ -448,7 +448,7 @@ impl<'a> DispatchHead<'a> {
 
     /// The same head, eligible only on the ranks `is_eligible` accepts, and refused for load
     /// on the ranks `is_overloaded` accepts. The router sets both from the request's
-    /// allow-list, routing constraints, the available workers and the host's load view; a
+    /// pin, allow-list, routing constraints, the available workers and the host's load view; a
     /// plugin's tests set them to stand in for those. `restricted` is
     /// [`Self::is_restricted`].
     pub fn with_eligibility(
@@ -498,7 +498,7 @@ impl<'a> DispatchHead<'a> {
         self.queued_at
     }
 
-    /// Whether worker selection may place this head on `worker`: its allow-list, routing
+    /// Whether worker selection may place this head on `worker`: its pin, allow-list, routing
     /// constraints and the available workers permit the rank, which has a configuration. A
     /// rank's load does not count; the router's own capacity check judges that after a `Go`.
     /// A `Go` target the head may not use is not dispatched.
@@ -507,10 +507,10 @@ impl<'a> DispatchHead<'a> {
     }
 
     /// Whether the head may use fewer ranks than the configured workers offer: the request
-    /// has an allow-list, hard routing constraints or an available set narrowed for it, or
-    /// the router's available workers leave out a configured worker. When false,
-    /// [`Self::is_eligible`] accepts every configured rank, so a gate may answer a question
-    /// about the whole pool without asking it rank by rank.
+    /// has a pinned worker, an allow-list, hard routing constraints or an available set
+    /// narrowed for it, or the router's available workers leave out a configured worker. When
+    /// false, [`Self::is_eligible`] accepts every configured rank, so a gate may answer a
+    /// question about the whole pool without asking it rank by rank.
     pub fn is_restricted(&self) -> bool {
         self.restricted
     }
