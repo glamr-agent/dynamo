@@ -310,10 +310,13 @@ impl SharedState {
         self.block_hashes(&output, &meta.prompt_hashes, progress)
     }
 
+    /// Workers that serve the work `W` charges. On a prefill hop `W` includes the decode steps,
+    /// so the decode pool counts as well.
     fn capacity(&self, snapshot: &WorkerCapacitySnapshot) -> f64 {
-        self.config
-            .capacity_override
-            .unwrap_or_else(|| snapshot.live_worker_count().max(1) as f64)
+        self.config.capacity_override.unwrap_or_else(|| {
+            let decode_workers = snapshot.decode_pool().map_or(0, |pool| pool.live_workers());
+            (snapshot.live_worker_count() + decode_workers).max(1) as f64
+        })
     }
 
     fn notify_recheck(&self) {
@@ -863,6 +866,25 @@ mod tests {
         assert!(classifier.tracked_requests.is_empty());
         assert!(classifier.inner.state.lock().ta.requests.is_empty());
         classify(&mut classifier, request("other")).unwrap();
+    }
+
+    #[test]
+    fn prefill_hop_entitlement_counts_the_decode_pool() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let prefill = || {
+            WorkerCapacitySnapshot::new([(worker, 10_000)])
+                .with_live_workers([worker, WorkerWithDpRank::new(2, 0)])
+        };
+        let classifier = test_classifier(DuruConfig::default());
+        assert_eq!(classifier.inner.capacity(&prefill()), 2.0);
+        // W charges decode steps too, so the decode ranks that run them count.
+        let disaggregated = prefill().with_decode_pool(Some(DecodePoolCapacity::new(3, 0)));
+        assert_eq!(classifier.inner.capacity(&disaggregated), 5.0);
+        let pinned = test_classifier(DuruConfig {
+            capacity_override: Some(4.0),
+            ..DuruConfig::default()
+        });
+        assert_eq!(pinned.inner.capacity(&disaggregated), 4.0);
     }
 
     #[tokio::test(start_paused = true)]

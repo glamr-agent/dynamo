@@ -49,7 +49,11 @@ pub(crate) fn capacity_provider(
                 usize::try_from(capacity).unwrap_or(usize::MAX),
             ))
         });
-        Arc::new(WorkerCapacitySnapshot::new(capacities).with_live_workers(live_workers))
+        Arc::new(
+            WorkerCapacitySnapshot::new(capacities)
+                .with_live_workers(live_workers)
+                .with_decode_pool(context.decode_pool()),
+        )
     })
 }
 
@@ -381,6 +385,18 @@ mod tests {
         assert_eq!(snapshot.capacity(WorkerWithDpRank::new(1, 0)), Some(160));
         assert!(snapshot.is_live(WorkerWithDpRank::new(2, 0)));
         assert!(!snapshot.is_live(WorkerWithDpRank::new(3, 0)));
+        assert_eq!(snapshot.decode_pool(), None);
+
+        // A prefill hop also reports the decode pool its requests go on to.
+        let decode_pool = DecodePoolCapacity::new(3, 9_000);
+        let context = dynamo_kv_router::plugins::testing::prefill_request_classifier_context(
+            Arc::new(std::sync::atomic::AtomicU32::new(16)),
+            Vec::new,
+            move || Some(decode_pool),
+        );
+        assert_eq!(context.serving_role(), WorkerType::Prefill);
+        let snapshot = capacity_provider(context).snapshot();
+        assert_eq!(snapshot.decode_pool(), Some(decode_pool));
     }
 
     #[test]

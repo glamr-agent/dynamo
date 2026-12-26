@@ -378,6 +378,7 @@ impl<M> State<M> {
         let may_fit = pinned_worker.is_some()
             || required <= self.largest_room(capacities, use_resume_ceiling);
         if may_fit
+            && self.decode_pool_fits(required, capacities, ceiling)
             && let Some(worker) = self.fit_worker(
                 required,
                 pinned_worker,
@@ -735,6 +736,32 @@ impl<M> State<M> {
             })
             .min_by_key(|(worker, used)| (*used, *worker))
             .map(|(worker, _)| worker)
+    }
+
+    /// Whether the decode pool behind a prefill hop has room for `required` more tokens under
+    /// `ceiling`. Each program also keeps its context on a decode rank, so the pool must hold
+    /// every booked charge. True when the snapshot has no decode pool or it reports no
+    /// capacity.
+    fn decode_pool_fits(
+        &self,
+        required: usize,
+        capacities: &WorkerCapacitySnapshot,
+        ceiling: f64,
+    ) -> bool {
+        let Some(pool) = capacities
+            .decode_pool()
+            .filter(|pool| pool.kv_capacity_tokens() > 0)
+        else {
+            return true;
+        };
+        let limit = scale_tokens(
+            usize::try_from(pool.kv_capacity_tokens()).unwrap_or(usize::MAX),
+            ceiling,
+        );
+        self.normal_usage
+            .values()
+            .fold(required, |total, used| total.saturating_add(*used))
+            <= limit
     }
 
     /// The live rank with the most room once its acting programs' tokens have decayed. The
@@ -1451,6 +1478,46 @@ mod tests {
             caps,
             now,
         );
+    }
+
+    #[test]
+    fn prefill_hop_admits_a_new_program_only_while_the_decode_pool_has_room() {
+        use dynamo_kv_router::plugins::request_classifier::DecodePoolCapacity;
+
+        let mut state = state(config());
+        // Two prefill ranks with plenty of room, behind a decode pool of 700 tokens.
+        let caps = capacities(&[(1, 1_000), (2, 1_000)])
+            .with_decode_pool(Some(DecodePoolCapacity::new(1, 700)));
+        let now = Instant::now();
+        register(&mut state, "a1", "a", 200, now);
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+
+        // 300 booked on prefill rank 1. Rank 2 is empty, but the decode pool holds both
+        // programs, and 300 + 500 is past its 700.
+        register(&mut state, "b1", "b", 400, now);
+        assert!(matches!(
+            state.check("b1", &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+        // Without a decode pool the same program fits on rank 2.
+        let aggregated = capacities(&[(1, 1_000), (2, 1_000)]);
+        assert_eq!(
+            state.check("b1", &aggregated, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        // A forced dispatch does not wait for decode room, as it does not for a rank's.
+        let forced = now + Duration::from_secs(60);
+        assert!(matches!(
+            state.check("b1", &caps, forced),
+            DispatchDecision::Go {
+                target: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

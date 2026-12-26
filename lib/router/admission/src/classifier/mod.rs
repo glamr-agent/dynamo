@@ -7,7 +7,7 @@ mod inputs;
 mod progress;
 mod runtime;
 
-pub use inputs::RequestClassifierContext;
+pub use inputs::{DecodePoolCapacity, RequestClassifierContext};
 pub use progress::{RequestProgress, RequestProgressUpdater};
 pub use runtime::{ClassificationError, RequestClassifierRuntime, RequestLifecycle};
 

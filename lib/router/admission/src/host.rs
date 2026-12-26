@@ -58,6 +58,17 @@ pub fn request_classifier_context(
     RequestClassifierContext::with_shared_block_size(block_size, workers)
 }
 
+/// The classifier context of a disaggregated prefill hop: [`request_classifier_context`] over
+/// the prefill workers, with role `Prefill` and `decode_pool` reading the pool its requests
+/// decode on. The callback must return cached state without blocking I/O.
+pub fn prefill_request_classifier_context(
+    block_size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    workers: impl Fn() -> Vec<dynamo_router_protocol::columns::WorkerInfo> + Send + Sync + 'static,
+    decode_pool: impl Fn() -> Option<crate::DecodePoolCapacity> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    RequestClassifierContext::with_shared_block_size(block_size, workers).for_prefill(decode_pool)
+}
+
 /// The view of one queue head a dispatch gate reads, over the facts of the queued request.
 /// The queue builds one per head it asks the gate about.
 pub fn dispatch_head<'a>(
