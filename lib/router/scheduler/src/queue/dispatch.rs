@@ -61,10 +61,8 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
             || self.queued.eligibility_refresh.is_some()
     }
 
-    /// Whether selection may place the head on `worker`, its load aside: the request's
-    /// allow-list, routing constraints and the available workers.
-    // The configs are borrowed per rank, not across the gate's call: a gate's capacity
-    // provider may read the same watch.
+    /// Whether selection may place the head on `worker`, its load aside.
+    // Borrowed per rank, not across the gate's call: its capacity provider may read this watch.
     fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
         self.queued
             .request
@@ -276,9 +274,8 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
         queued: &QueuedRequest,
     ) -> LaneCheck {
         let request = &queued.request;
-        // A gate's target is the rank whose room the gate checked, so it is judged alone, as
-        // an exclusive selector's is, and the head does not fall back to a rank the gate did
-        // not check, with or without the class queueing on capacity.
+        // A gate's target is the rank whose room it checked, so it is judged alone, as an
+        // exclusive selector's is, and the head never falls back to an unchecked rank.
         let gate_named = self.gate.is_some()
             && request.pinned_worker.is_none()
             && queued.gate_target.get().is_some();

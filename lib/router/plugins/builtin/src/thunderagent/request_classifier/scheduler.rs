@@ -456,9 +456,8 @@ impl<M> State<M> {
         }
         if pinned_worker.is_none() && ranks.is_restricted() && !self.sizes_a_rank(capacities, ranks)
         {
-            // No rank the head may use has a capacity card: as with none at all, nothing
-            // can be sized, so nothing is held. An unrestricted head shares the pool-wide
-            // answer above, so the held path asks no rank.
+            // No rank the head may use has a capacity card, so nothing can be sized or held.
+            // An unrestricted head got the pool-wide answer above.
             return go(None);
         }
         if forced {
@@ -2039,8 +2038,8 @@ mod tests {
         assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
-        // b finishes its session and room returns on the rank. On a prefill hop whose decode
-        // pool has 0.8 * 500 = 400 tokens of resume room, a's 500 does not fit there.
+        // b finishes and room returns on the rank, but a decode pool with 400 tokens
+        // of resume room (0.8 * 500) cannot fit a's 500.
         let tight = capacities(&[(1, 1_000)]).with_decode_pool(Some(
             dynamo_kv_router::plugins::request_classifier::DecodePoolCapacity::new(1, 500),
         ));
