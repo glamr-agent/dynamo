@@ -44,6 +44,8 @@ enum DuruClassifierError {
 #[derive(Debug)]
 struct RequestMeta {
     root_id: String,
+    /// The KV block size the turn's hashes were chunked at, read once when it was classified.
+    block_size: usize,
     prompt_tokens: usize,
     routing_tokens: usize,
     prompt_hashes: Vec<u64>,
@@ -58,19 +60,18 @@ struct RequestMeta {
 impl RequestMeta {
     /// Tokens of this prompt the session's own history covers. Walking the prompt's blocks
     /// costs one lookup per block, so the answer is kept until the session's history changes.
-    fn prefix_credit(
-        &self,
-        session: &str,
-        history: &SessionBlockHistory,
-        block_size: usize,
-    ) -> usize {
+    fn prefix_credit(&self, session: &str, history: &SessionBlockHistory) -> usize {
+        if self.block_size != history.block_size() {
+            // Classified before the worker pool changed block size: its hashes match nothing.
+            return 0;
+        }
         let version = history.blocks_version(session);
         if version != self.credit_version.get() {
             self.standalone_cached_tokens.set(history.cached_tokens(
                 session,
                 &self.prompt_hashes,
                 self.prompt_tokens,
-                block_size,
+                self.block_size,
             ));
             self.credit_version.set(version);
         }
@@ -141,11 +142,11 @@ impl DuruInnerState {
         self.winner = None;
     }
 
-    fn refresh_cache_credit(&self, request_id: &str, block_size: usize) {
+    fn refresh_cache_credit(&self, request_id: &str) {
         if let Some(request) = self.ta.requests.get(request_id) {
             request
                 .meta
-                .prefix_credit(&request.session_id, &self.history, block_size);
+                .prefix_credit(&request.session_id, &self.history);
         }
     }
 
@@ -161,10 +162,9 @@ impl DuruInnerState {
         let Some(request) = self.ta.requests.get(id) else {
             return (None, None);
         };
-        let cached =
-            request
-                .meta
-                .prefix_credit(&request.session_id, &self.history, shared.block_size);
+        let cached = request
+            .meta
+            .prefix_credit(&request.session_id, &self.history);
         let meta = &request.meta;
         if self.ta.in_flight_requests().len() > 0
             && !settled
@@ -221,7 +221,9 @@ impl DuruInnerState {
 struct SharedState {
     config: DuruConfig,
     cost_model: CostModel,
-    block_size: usize,
+    /// The host's current KV block size. A host that keeps the classifier while it rebuilds
+    /// the worker pool changes it, so each turn reads it when it is classified.
+    block_size: Box<dyn Fn() -> usize + Send + Sync>,
     hash_builder: RandomState,
     state: Mutex<DuruInnerState>,
     capacity_cache: WorkerCapacityCache,
@@ -232,14 +234,14 @@ impl SharedState {
     fn new(
         mut config: DuruConfig,
         cost_model: CostModel,
-        block_size: usize,
+        block_size: Box<dyn Fn() -> usize + Send + Sync>,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
         if let Some(header) = &mut config.root_header {
             header.make_ascii_lowercase();
         }
         let initial_capacity = config.capacity_override.unwrap_or(1.0);
-        let history = SessionBlockHistory::new(config.max_history_tokens_per_session, block_size);
+        let history = SessionBlockHistory::new(config.max_history_tokens_per_session, block_size());
         let ta = ThunderAgentState::new(config.thunderagent.clone(), ResumePolicy::Ranked);
         Self {
             config,
@@ -268,17 +270,23 @@ impl SharedState {
         }
     }
 
-    fn block_hashes(&self, tokens: &[u32], prefix: &[u64], progress: &RequestProgress) -> Vec<u64> {
+    fn block_hashes(
+        &self,
+        tokens: &[u32],
+        prefix: &[u64],
+        progress: &RequestProgress,
+        block_size: usize,
+    ) -> Vec<u64> {
         let Some(limit) = self
             .config
             .max_history_tokens_per_session
-            .checked_div(self.block_size)
+            .checked_div(block_size)
         else {
             return Vec::new();
         };
         let mut parent = prefix.last().copied();
         tokens
-            .chunks_exact(self.block_size)
+            .chunks_exact(block_size)
             .take(limit.saturating_sub(prefix.len()))
             .enumerate()
             .map(|(index, block)| {
@@ -298,16 +306,15 @@ impl SharedState {
         let Some(prompt) = Self::reusable_prompt(progress, meta.routing_tokens) else {
             return Vec::new();
         };
-        let covered = meta.prompt_hashes.len() * self.block_size;
-        if self.block_size == 0
-            || self.config.max_history_tokens_per_session - covered < self.block_size
-        {
+        let block_size = meta.block_size;
+        let covered = meta.prompt_hashes.len() * block_size;
+        if block_size == 0 || self.config.max_history_tokens_per_session - covered < block_size {
             return Vec::new();
         }
         // Take one snapshot after retry reconciliation. Output may finish the prompt's last block.
         let mut output = progress.output_tokens();
         output.splice(..0, prompt[covered..].iter().copied());
-        self.block_hashes(&output, &meta.prompt_hashes, progress)
+        self.block_hashes(&output, &meta.prompt_hashes, progress, block_size)
     }
 
     /// Workers that serve the work `W` charges. On a prefill hop `W` includes the decode steps,
@@ -343,10 +350,40 @@ pub struct DuruClassifier {
 }
 
 impl DuruClassifier {
-    pub fn with_capacity_provider(
+    #[cfg(test)]
+    fn with_capacity_provider(
         config: DuruConfig,
         cost_model: CostModel,
         block_size: usize,
+        capacity_provider: Arc<dyn WorkerCapacityProvider>,
+    ) -> Self {
+        Self::with_block_size(
+            config,
+            cost_model,
+            Box::new(move || block_size),
+            capacity_provider,
+        )
+    }
+
+    /// A classifier over the host's context, reading its block size as each turn is classified.
+    fn from_context(
+        config: DuruConfig,
+        cost_model: CostModel,
+        context: RequestClassifierContext,
+    ) -> Self {
+        let capacity_provider = capacity_provider(context.clone());
+        Self::with_block_size(
+            config,
+            cost_model,
+            Box::new(move || context.block_size() as usize),
+            capacity_provider,
+        )
+    }
+
+    fn with_block_size(
+        config: DuruConfig,
+        cost_model: CostModel,
+        block_size: Box<dyn Fn() -> usize + Send + Sync>,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
         Self {
@@ -388,12 +425,14 @@ impl RequestClassifier for DuruClassifier {
         let session_id = session.session_id().to_owned();
         let session_final = session.session_final() == Some(true);
         let progress = request.progress();
+        let block_size = (self.inner.block_size)();
         let prompt = SharedState::reusable_prompt(progress, info.isl_tokens());
         let prompt_tokens = prompt
             .or_else(|| progress.prompt_tokens())
             .map_or_else(|| progress.context_tokens(), <[u32]>::len);
-        let prompt_hashes =
-            prompt.map_or_else(Vec::new, |ids| self.inner.block_hashes(ids, &[], progress));
+        let prompt_hashes = prompt.map_or_else(Vec::new, |ids| {
+            self.inner.block_hashes(ids, &[], progress, block_size)
+        });
         let registration = RequestRegistration::new(
             request_id.to_owned(),
             session_id.clone(),
@@ -408,6 +447,11 @@ impl RequestClassifier for DuruClassifier {
         let ingress_score = {
             let mut inner = self.inner.state.lock();
             inner.sync_expired_programs(now);
+            if inner.history.block_size() != block_size {
+                inner.history.reset_block_size(block_size);
+                // Waiting turns' credit came from the forgotten blocks.
+                inner.invalidate_gate_cache();
+            }
             let DuruInnerState {
                 ta,
                 history,
@@ -420,13 +464,14 @@ impl RequestClassifier for DuruClassifier {
                         &session_id,
                         &prompt_hashes,
                         prompt_tokens,
-                        self.inner.block_size,
+                        block_size,
                         now,
                     );
                     let root_id =
                         history.resolve_root_id(session, self.inner.explicit_root(session));
                     RequestMeta {
                         root_id,
+                        block_size,
                         prompt_hashes,
                         prompt_tokens,
                         routing_tokens: info.isl_tokens(),
@@ -477,7 +522,7 @@ impl RequestClassifier for DuruClassifier {
                 .live_u
                 .set_capacity(self.inner.capacity(&capacities), now);
             if let ClassifyEvent::Sent { request_id, .. } = &event {
-                inner.refresh_cache_credit(request_id, self.inner.block_size);
+                inner.refresh_cache_credit(request_id);
             }
             let inner = &mut *inner;
             let terminal = match &event {
@@ -494,7 +539,9 @@ impl RequestClassifier for DuruClassifier {
                 if remaining != 0.0 {
                     inner.live_u.record_work(&meta.root_id, remaining, now);
                 }
-                let record_hashes = completed || counts.1 > 0;
+                // A turn chunked at a block size the history no longer uses records nothing.
+                let record_hashes =
+                    (completed || counts.1 > 0) && meta.block_size == inner.history.block_size();
                 let output_hashes = if record_hashes && !request.session_final {
                     self.inner.output_hashes(meta, &request.progress)
                 } else {
@@ -575,8 +622,7 @@ impl DispatchGate for DuruGate {
                     .map(|(id, request, arrival, can_resume)| {
                         let session = request.session_id.as_str();
                         let meta = &request.meta;
-                        let cached =
-                            meta.prefix_credit(session, &inner.history, self.inner.block_size);
+                        let cached = meta.prefix_credit(session, &inner.history);
                         let (score, wake) = inner.live_u.score_and_alpha_wake(
                             &meta.root_id,
                             meta.prompt_tokens,
@@ -746,7 +792,7 @@ impl DispatchGate for DuruGate {
         let capacities = self.inner.capacity_cache.snapshot();
         let needs_recheck = {
             let mut inner = self.inner.state.lock();
-            inner.refresh_cache_credit(request_id, self.inner.block_size);
+            inner.refresh_cache_credit(request_id);
             let changed = inner
                 .ta
                 .dispatched(request_id, target, &capacities, Instant::now());
@@ -798,11 +844,10 @@ pub(crate) fn request_classifier_provider(
         },
     };
     Ok(Arc::new(move |context| {
-        Box::new(DuruClassifier::with_capacity_provider(
+        Box::new(DuruClassifier::from_context(
             config.clone(),
             cost_model.clone(),
-            context.block_size() as usize,
-            capacity_provider(context),
+            context,
         ))
     }))
 }
@@ -1121,6 +1166,116 @@ mod tests {
         .unwrap();
         check_work(1);
         cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_follows_the_hosts_block_size_across_a_pool_replacement() {
+        // At 64-token blocks a 32-token budget keeps nothing; at 32 it keeps one block.
+        assert_eq!(block_size_replacement(32).await, (32, 0));
+        // A turn chunked at 64 that ends after the switch records nothing into the history.
+        assert_eq!(block_size_replacement(128).await, (63, 0));
+    }
+
+    /// Runs turns of one session across a prefill pool replacement from 64-token blocks to
+    /// 32 under a `budget`-token history, while a turn of another session classified at 64
+    /// is still running. Returns the session's prefix credit on its second turn after the
+    /// replacement, and the history version of the other session once its turn ends.
+    async fn block_size_replacement(budget: usize) -> (usize, u64) {
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use dynamo_scheduler::ScheduleRequest;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        let block_size = Arc::new(AtomicU32::new(64));
+        let context = dynamo_kv_router::plugins::testing::request_classifier_context(
+            Arc::clone(&block_size),
+            || {
+                vec![WorkerInfo::new(
+                    WorkerWithDpRank::new(1, 0),
+                    WorkerCapacity::new(None, Some(10_000)),
+                )]
+            },
+        );
+        let config = DuruConfig {
+            max_history_tokens_per_session: budget,
+            ..Default::default()
+        };
+        let cost_model = CostModel::LinearFallback {
+            prefill_ms_per_token: config.fallback_prefill_ms_per_token,
+            decode_ms_per_step: config.fallback_decode_ms_per_step,
+        };
+        let classifier = DuruClassifier::from_context(config, cost_model, context);
+        let shared = Arc::clone(&classifier.inner);
+        let cancel = CancellationToken::new();
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            cancel.clone(),
+        );
+        assert!(scheduler.install_request_classifier(Box::new(classifier), cancel.clone()));
+        let prompt = Arc::new((0..64).collect::<Vec<u32>>());
+        // Admits one 64-token turn of `session` and returns its lifecycle and prefix credit.
+        let start = |id: &'static str, session: &'static str| {
+            let scheduler = Arc::clone(&scheduler);
+            let shared = Arc::clone(&shared);
+            let prompt = Arc::clone(&prompt);
+            async move {
+                let mut turn = scheduler.begin_request_lifecycle(id).unwrap().unwrap();
+                turn.observe_prompt_tokens(&prompt);
+                scheduler
+                    .schedule_request_admitted(ScheduleRequest {
+                        session_context: Some(SessionContext::new(
+                            session.into(),
+                            None,
+                            None,
+                            None,
+                        )),
+                        token_seq: None,
+                        ..test_schedule_request(
+                            ScheduleMode::TrackedWithLifecycle {
+                                request_id: id.into(),
+                            },
+                            64,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                turn.sent(WorkerWithDpRank::new(1, 0));
+                let credit = shared.state.lock().ta.requests[id]
+                    .meta
+                    .standalone_cached_tokens
+                    .get();
+                (turn, credit)
+            }
+        };
+        let finish = |mut turn: RequestLifecycle, id: &'static str| {
+            let shared = Arc::clone(&shared);
+            async move {
+                turn.complete();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while shared.state.lock().ta.requests.contains_key(id) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        let (stale, _) = start("stale", "other").await;
+        block_size.store(32, Ordering::Release);
+        let (turn, credit) = start("r1", "s").await;
+        assert_eq!(credit, 0);
+        finish(turn, "r1").await;
+        let (turn, credit) = start("r2", "s").await;
+        finish(turn, "r2").await;
+        finish(stale, "stale").await;
+        let stale_version = shared.state.lock().history.blocks_version("other");
+        cancel.cancel();
+        (credit, stale_version)
     }
 
     #[tokio::test(start_paused = true)]
