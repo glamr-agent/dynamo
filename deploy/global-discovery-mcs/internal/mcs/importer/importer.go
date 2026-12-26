@@ -419,11 +419,8 @@ func (i *Importer) SweepUnwatched(ctx context.Context) error {
 // namespaces (then default) where that is allowed; the API server fills in
 // every family it has and stores nothing. The probe carries the labels of a
 // derived Service of clusterset, so admission policies that admit derived
-// Services admit it too. If the probe is refused everywhere, it reads the
-// kubernetes Service of the default namespace, which lists only the primary
-// family on a dual-stack cluster, and then adds the other families of the
-// default ServiceCIDR (Kubernetes 1.33 and later). A failed ServiceCIDR read is
-// only logged, so the result is then the kubernetes Service's.
+// Services admit it too. If refused everywhere, it reads the kubernetes Service
+// (primary family only), plus the default ServiceCIDR's families when readable.
 func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) ([]corev1.IPFamily, error) {
 	var errs []error
 	for _, ns := range append(slices.Clone(namespaces), metav1NamespaceDefault) {
@@ -507,12 +504,8 @@ func kubernetesServiceIPFamilies(ctx context.Context, reader ctrlclient.Reader) 
 	return fams, nil
 }
 
-// serviceCIDRIPFamilies returns the families of the default ServiceCIDR, in
-// the order of its CIDRs. kube-apiserver creates it, named kubernetes, from
-// --service-cluster-ip-range and allocates ClusterIPs only of those families;
-// an added ServiceCIDR of another family is never allocated from, so the
-// others are not read. Kubernetes before 1.33 has no ServiceCIDR API, so the
-// Get fails there.
+// serviceCIDRIPFamilies returns the default ServiceCIDR's families in CIDR order; ClusterIPs
+// come only from its families, so added ServiceCIDRs are skipped. Needs Kubernetes 1.33+.
 func serviceCIDRIPFamilies(ctx context.Context, reader ctrlclient.Reader) ([]corev1.IPFamily, error) {
 	var sc networkingv1.ServiceCIDR
 	if err := reader.Get(ctx, types.NamespacedName{Name: "kubernetes"}, &sc); err != nil {

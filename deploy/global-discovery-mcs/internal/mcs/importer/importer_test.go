@@ -1047,9 +1047,8 @@ func TestRefusedIPFamilyProbeIsLogged(t *testing.T) {
 	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 }
 
-// With the probe refused, the default ServiceCIDR adds the families the
-// kubernetes Service does not list, after its primary family. A ServiceCIDR
-// read that fails leaves the kubernetes Service's families.
+// With the probe refused, the default ServiceCIDR adds families after the
+// kubernetes Service's primary; a failed read leaves the Service's families.
 func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	ctx := mcstest.Ctx(t)
 	refuse := func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ...ctrlclient.CreateOption) error {
