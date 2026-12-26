@@ -339,7 +339,7 @@ func (i *Importer) applyObjects(ctx context.Context, imp *mcsv1.ServiceImport, e
 
 	derivedKey := types.NamespacedName{Namespace: key.Namespace, Name: api.DerivedServiceName(key.Namespace, key.Name)}
 	headless := imp.GetType() == mcsv1.ServiceType_SERVICE_TYPE_HEADLESS
-	_, families := DerivedIPFamilies(imp, i.opts.ClusterIPFamilies)
+	_, families := DerivedIPFamilies(imp, i.clusterIPFamilies())
 	svc, svcFound, err := i.keptDerivedService(ctx, derivedKey, headless, families)
 	if err != nil {
 		return stepService, err
@@ -376,8 +376,13 @@ func (i *Importer) applyObjects(ctx context.Context, imp *mcsv1.ServiceImport, e
 			return stepService, err
 		}
 	}
-	derived := BuildDerivedService(imp, id.ClusterSet, uid, i.opts.ClusterIPFamilies)
-	if err := i.opts.Client.Apply(ctx, derived, ctrlclient.FieldOwner(api.FieldManager), ctrlclient.ForceOwnership); err != nil {
+	derived := BuildDerivedService(imp, id.ClusterSet, uid, i.clusterIPFamilies())
+	err = i.opts.Client.Apply(ctx, derived, ctrlclient.FieldOwner(api.FieldManager), ctrlclient.ForceOwnership)
+	if err != nil && i.rejectTentativeFamilies(err) {
+		derived = BuildDerivedService(imp, id.ClusterSet, uid, i.clusterIPFamilies())
+		err = i.opts.Client.Apply(ctx, derived, ctrlclient.FieldOwner(api.FieldManager), ctrlclient.ForceOwnership)
+	}
+	if err != nil {
 		return stepService, fmt.Errorf("apply derived Service %s: %w", derivedKey.Name, err)
 	}
 	if derived.ResourceVersion != nil {

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	discoveryv1ac "k8s.io/client-go/applyconfigurations/discovery/v1"
 	"k8s.io/client-go/tools/events"
@@ -964,19 +965,19 @@ func TestSweepUnwatchedDeletesManagedObjects(t *testing.T) {
 
 func TestDetectClusterIPFamilies(t *testing.T) {
 	ctx := mcstest.Ctx(t)
-	fams, err := DetectClusterIPFamilies(ctx, mcstest.FakeClient(t), nil, mcstest.ClusterSet, testr.New(t))
+	fams, _, err := DetectClusterIPFamilies(ctx, mcstest.FakeClient(t), nil, mcstest.ClusterSet, testr.New(t))
 	require.NoError(t, err)
 	assert.Nil(t, fams, "no kubernetes Service: unknown")
 
 	k8s := &corev1.Service{Namespace: "default", Name: "kubernetes", Spec: corev1.ServiceSpec{
 		ClusterIP: "10.96.0.1", ClusterIPs: []string{"10.96.0.1", "fd00::1"},
 	}}
-	fams, err = DetectClusterIPFamilies(ctx, mcstest.FakeClient(t, k8s), nil, mcstest.ClusterSet, testr.New(t))
+	fams, _, err = DetectClusterIPFamilies(ctx, mcstest.FakeClient(t, k8s), nil, mcstest.ClusterSet, testr.New(t))
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}, fams, "inferred from the ClusterIPs")
 
 	k8s.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
-	fams, err = DetectClusterIPFamilies(ctx, mcstest.FakeClient(t, k8s), nil, mcstest.ClusterSet, testr.New(t))
+	fams, _, err = DetectClusterIPFamilies(ctx, mcstest.FakeClient(t, k8s), nil, mcstest.ClusterSet, testr.New(t))
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{corev1.IPv6Protocol}, fams)
 
@@ -984,7 +985,7 @@ func TestDetectClusterIPFamilies(t *testing.T) {
 	failing := mcstest.FakeClientWith(t, interceptor.Funcs{Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
 		return boom
 	}})
-	_, err = DetectClusterIPFamilies(ctx, failing, nil, mcstest.ClusterSet, testr.New(t))
+	_, _, err = DetectClusterIPFamilies(ctx, failing, nil, mcstest.ClusterSet, testr.New(t))
 	assert.ErrorIs(t, err, boom)
 
 	// The API server answers a dry-run create with every family it has; the
@@ -1010,7 +1011,7 @@ func TestDetectClusterIPFamilies(t *testing.T) {
 		svc.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol, corev1.IPv4Protocol}
 		return nil
 	}}, k8s)
-	fams, err = DetectClusterIPFamilies(ctx, answering, []string{"denied", "llm"}, mcstest.ClusterSet, testr.New(t))
+	fams, _, err = DetectClusterIPFamilies(ctx, answering, []string{"denied", "llm"}, mcstest.ClusterSet, testr.New(t))
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{corev1.IPv6Protocol, corev1.IPv4Protocol}, fams, "the dry run wins over the kubernetes Service")
 	assert.Equal(t, []string{"denied", "llm"}, dryRuns)
@@ -1032,7 +1033,7 @@ func TestRefusedIPFamilyProbeIsLogged(t *testing.T) {
 	}}, k8s)
 	var logged []string
 	log := funcr.New(func(prefix, args string) { logged = append(logged, args) }, funcr.Options{})
-	fams, err := DetectClusterIPFamilies(ctx, refusing, []string{"llm"}, mcstest.ClusterSet, log)
+	fams, _, err := DetectClusterIPFamilies(ctx, refusing, []string{"llm"}, mcstest.ClusterSet, log)
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{corev1.IPv4Protocol}, fams)
 	require.Len(t, probeLabels, 2, "the watched namespace, then default")
@@ -1047,8 +1048,9 @@ func TestRefusedIPFamilyProbeIsLogged(t *testing.T) {
 	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
 }
 
-// With the probe refused, the default ServiceCIDR adds families after the
-// kubernetes Service's primary; a failed read leaves the Service's families.
+// With the probe refused, the default ServiceCIDR adds families, as tentative,
+// after the kubernetes Service's primary; a failed read leaves the Service's
+// families.
 func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	ctx := mcstest.Ctx(t)
 	refuse := func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ...ctrlclient.CreateOption) error {
@@ -1058,26 +1060,28 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 		return &corev1.Service{Namespace: "default", Name: "kubernetes", Spec: corev1.ServiceSpec{IPFamilies: []corev1.IPFamily{fam}}}
 	}
 	serviceCIDR := func(name string, cidrs ...string) *networkingv1.ServiceCIDR {
-		return &networkingv1.ServiceCIDR{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.ServiceCIDRSpec{CIDRs: cidrs}}
+		return &networkingv1.ServiceCIDR{Name: name, Spec: networkingv1.ServiceCIDRSpec{CIDRs: cidrs}}
 	}
 	v4, v6 := corev1.IPv4Protocol, corev1.IPv6Protocol
 	for _, tc := range []struct {
-		name string
-		objs []ctrlclient.Object
-		want []corev1.IPFamily
+		name          string
+		objs          []ctrlclient.Object
+		want          []corev1.IPFamily
+		wantTentative []corev1.IPFamily
 	}{
-		{"IPv4 primary", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v4, v6}},
-		{"IPv6 primary", []ctrlclient.Object{kubernetes(v6), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v6, v4}},
-		{"added ServiceCIDR ignored", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16"), serviceCIDR("extra-v6", "fd00:10:97::/112")}, []corev1.IPFamily{v4}},
-		{"no kubernetes Service", []ctrlclient.Object{serviceCIDR("a-extra", "10.97.0.0/16"), serviceCIDR("kubernetes", "fd00:10:96::/112", "10.96.0.0/16")}, []corev1.IPFamily{v6, v4}},
+		{"IPv4 primary", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v4, v6}, []corev1.IPFamily{v6}},
+		{"IPv6 primary", []ctrlclient.Object{kubernetes(v6), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112")}, []corev1.IPFamily{v6, v4}, []corev1.IPFamily{v4}},
+		{"added ServiceCIDR ignored", []ctrlclient.Object{kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16"), serviceCIDR("extra-v6", "fd00:10:97::/112")}, []corev1.IPFamily{v4}, nil},
+		{"no kubernetes Service", []ctrlclient.Object{serviceCIDR("a-extra", "10.97.0.0/16"), serviceCIDR("kubernetes", "fd00:10:96::/112", "10.96.0.0/16")}, []corev1.IPFamily{v6, v4}, []corev1.IPFamily{v6, v4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logged []string
 			log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
 			c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, tc.objs...)
-			fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
+			fams, tentative, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, fams)
+			assert.Equal(t, tc.wantTentative, tentative)
 			require.Len(t, logged, 1)
 			assert.Contains(t, logged[0], "the default ServiceCIDR")
 			assert.Contains(t, logged[0], "exceeded quota: services")
@@ -1102,9 +1106,10 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 				}
 				return c.Get(ctx, key, obj, opts...)
 			}}, kubernetes(v4), serviceCIDR("kubernetes", "10.96.0.0/16", "fd00:10:96::/112"))
-			fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
+			fams, tentative, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 			require.NoError(t, err)
 			assert.Equal(t, []corev1.IPFamily{v4}, fams)
+			assert.Nil(t, tentative)
 			require.Len(t, logged, 1)
 			assert.Contains(t, logged[0], "exceeded quota: services")
 			assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
@@ -1115,11 +1120,58 @@ func TestRefusedIPFamilyProbeReadsServiceCIDRs(t *testing.T) {
 	var logged []string
 	log := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
 	c := mcstest.FakeClientWith(t, interceptor.Funcs{Create: refuse}, kubernetes(v4), serviceCIDR("kubernetes", "bad", "fd00:10:96::/112"))
-	fams, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
+	fams, _, err := DetectClusterIPFamilies(ctx, c, nil, mcstest.ClusterSet, log)
 	require.NoError(t, err)
 	assert.Equal(t, []corev1.IPFamily{v4}, fams)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "default ServiceCIDR could not be read")
+}
+
+// A ServiceCIDR can keep a family the API server no longer has. The first
+// rejection of that family drops it, and the derived Service is applied
+// again with the confirmed families.
+func TestRejectedTentativeFamilyIsDropped(t *testing.T) {
+	var rejected atomic.Int32
+	funcs := interceptor.Funcs{
+		Apply: func(ctx context.Context, c ctrlclient.WithWatch, obj runtime.ApplyConfiguration, opts ...ctrlclient.ApplyOption) error {
+			if svc, ok := obj.(*corev1ac.ServiceApplyConfiguration); ok {
+				for i, f := range svc.Spec.IPFamilies {
+					if f == corev1.IPv6Protocol {
+						rejected.Add(1)
+						return apierrors.NewInvalid(schema.GroupKind{Kind: "Service"}, *svc.Name, field.ErrorList{
+							field.Invalid(field.NewPath("spec", "ipFamilies").Index(i), f, "not configured on this cluster"),
+						})
+					}
+				}
+			}
+			return c.Apply(ctx, obj, opts...)
+		},
+	}
+	dualStack := func(name string) *mcsv1.ServiceImport {
+		imp := testImport()
+		imp.Name = name
+		imp.IpFamilies = []mcsv1.IPFamily{mcsv1.IPFamily_IP_FAMILY_IPV6, mcsv1.IPFamily_IP_FAMILY_IPV4}
+		return imp
+	}
+	families := []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
+
+	e := newEnvWith(t, Options{ClusterIPFamilies: families, TentativeIPFamilies: []corev1.IPFamily{corev1.IPv6Protocol}}, funcs, testNamespace())
+	e.sync(t, dualStack("frontend"), dualStack("backend"))
+	assert.Equal(t, int32(1), rejected.Load(), "only the first apply lists the rejected family")
+	for _, name := range []string{"frontend", "backend"} {
+		svc, _ := e.derived(t, name)
+		assert.Equal(t, []corev1.IPFamily{corev1.IPv4Protocol}, svc.Spec.IPFamilies, name)
+	}
+
+	// A family the probe or the kubernetes Service confirmed is not dropped.
+	rejected.Store(0)
+	e = newEnvWith(t, Options{ClusterIPFamilies: families}, funcs, testNamespace())
+	e.imp.SnapshotStart()
+	e.imp.Upsert(dualStack("frontend"))
+	e.imp.Synced("rev")
+	require.Error(t, e.reconcile(t, testNS, "frontend"))
+	require.Error(t, e.reconcile(t, testNS, "frontend"))
+	assert.Equal(t, int32(2), rejected.Load())
 }
 
 func TestUnchangedImportsAreNotReapplied(t *testing.T) {

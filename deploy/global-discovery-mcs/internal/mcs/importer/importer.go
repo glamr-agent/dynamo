@@ -29,7 +29,9 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -83,6 +85,11 @@ type Options struct {
 	// families the cluster has. Nil lists none and lets the API server
 	// choose.
 	ClusterIPFamilies []corev1.IPFamily
+	// TentativeIPFamilies are the families of ClusterIPFamilies seen only in
+	// the default ServiceCIDR, which can keep a family the API server no
+	// longer has. The first derived Service the API server rejects for one
+	// of them drops them all until the controller restarts.
+	TentativeIPFamilies []corev1.IPFamily
 	// WatchNamespaces restricts the imports applied; empty means all.
 	WatchNamespaces []string
 	// MaxConcurrentReconciles bounds the workers; default 1.
@@ -123,6 +130,9 @@ type Importer struct {
 	// are the controller's own writes, not drift. The slice entries also
 	// remember which slices the previous apply wrote.
 	written map[types.NamespacedName]map[string]string
+	// tentativeRejected is set once the API server rejected a family of
+	// opts.TentativeIPFamilies.
+	tentativeRejected atomic.Bool
 }
 
 // New returns an Importer. Add it to the manager and call SetupWithManager.
@@ -153,6 +163,42 @@ func New(opts Options) *Importer {
 		epochs:      map[types.NamespacedName]uint64{},
 		written:     map[types.NamespacedName]map[string]string{},
 	}
+}
+
+// clusterIPFamilies returns the families derived Services may list.
+func (i *Importer) clusterIPFamilies() []corev1.IPFamily {
+	if len(i.opts.TentativeIPFamilies) == 0 || !i.tentativeRejected.Load() {
+		return i.opts.ClusterIPFamilies
+	}
+	var fams []corev1.IPFamily
+	for _, f := range i.opts.ClusterIPFamilies {
+		if !slices.Contains(i.opts.TentativeIPFamilies, f) {
+			fams = append(fams, f)
+		}
+	}
+	return fams
+}
+
+// rejectTentativeFamilies reports whether err is the API server refusing an
+// IP family while there are tentative families, and stops listing them.
+func (i *Importer) rejectTentativeFamilies(err error) bool {
+	if len(i.opts.TentativeIPFamilies) == 0 || !apierrors.IsInvalid(err) {
+		return false
+	}
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	for _, c := range status.Status().Details.Causes {
+		if strings.HasPrefix(c.Field, "spec.ipFamilies") {
+			if i.tentativeRejected.CompareAndSwap(false, true) {
+				i.opts.Logger.Info("The API server rejected an IP family found only in the default ServiceCIDR; "+
+					"derived Services no longer list it", "dropped", i.opts.TentativeIPFamilies, "error", err.Error())
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // appliedHash returns the hash last applied for key, or empty, and the
@@ -420,21 +466,22 @@ func (i *Importer) SweepUnwatched(ctx context.Context) error {
 // every family it has and stores nothing. The probe carries the labels of a
 // derived Service of clusterset, so admission policies that admit derived
 // Services admit it too. If refused everywhere, it reads the kubernetes Service
-// (primary family only), plus the default ServiceCIDR's families when readable.
-func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) ([]corev1.IPFamily, error) {
+// (primary family only), plus the default ServiceCIDR's families when readable;
+// those added from the ServiceCIDR are also returned as tentative.
+func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) (fams, tentative []corev1.IPFamily, err error) {
 	var errs []error
 	for _, ns := range append(slices.Clone(namespaces), metav1NamespaceDefault) {
-		fams, err := dryRunIPFamilies(ctx, c, ns, clusterset)
-		if err == nil && len(fams) > 0 {
-			return fams, nil
+		probed, perr := dryRunIPFamilies(ctx, c, ns, clusterset)
+		if perr == nil && len(probed) > 0 {
+			return probed, nil, nil
 		}
-		if err != nil {
-			errs = append(errs, err)
+		if perr != nil {
+			errs = append(errs, perr)
 		}
 	}
-	fams, err := kubernetesServiceIPFamilies(ctx, c)
+	fams, err = kubernetesServiceIPFamilies(ctx, c)
 	if err != nil {
-		return nil, errors.Join(append(errs, err)...)
+		return nil, nil, errors.Join(append(errs, err)...)
 	}
 	cidrFams, cidrErr := serviceCIDRIPFamilies(ctx, c)
 	if cidrErr == nil {
@@ -442,24 +489,25 @@ func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespace
 		for _, f := range cidrFams {
 			if !slices.Contains(fams, f) {
 				fams = append(fams, f)
+				tentative = append(tentative, f)
 			}
 		}
 	}
 	if len(errs) == 0 {
-		return fams, nil
+		return fams, tentative, nil
 	}
 	if cidrErr == nil {
 		log.Info("The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
 			"using the kubernetes Service and the default ServiceCIDR",
 			"error", errors.Join(errs...).Error(), "families", fams)
-		return fams, nil
+		return fams, tentative, nil
 	}
 	log.Error(errors.Join(append(errs, cidrErr)...), "The API server refused the dry-run probe for the cluster's IP families in every namespace "+
 		"and the default ServiceCIDR could not be read (it needs Kubernetes 1.33 and the get permission); "+
 		"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
 		"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
 		"families", fams)
-	return fams, nil
+	return fams, nil, nil
 }
 
 func dryRunIPFamilies(ctx context.Context, c ctrlclient.Client, namespace, clusterset string) ([]corev1.IPFamily, error) {
