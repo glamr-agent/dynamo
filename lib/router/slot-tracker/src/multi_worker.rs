@@ -3636,10 +3636,8 @@ mod tests {
         assert_eq!(sequences.active_request_counts()[&worker_a], 0);
         assert_eq!(sequences.active_blocks()[&worker_a], 0);
 
-        // The retry's `Free` overtakes the retry's Add, and attempt 1's late `Free` follows
-        // it. That `Free` must not lose the retry's: on req-2 it frees attempt 1's mirror,
-        // which the held `Free` was waiting on; on req-3 it lands on attempt 2's mirror
-        // while attempt 3's `Free` is held.
+        // The retry's `Free` overtakes its Add, then attempt 1's late `Free` arrives. The held
+        // retry `Free` must survive whether attempt 1 (req-2) or 2 (req-3) is booked.
         for (request_id, booked, retry) in [("req-2", 1, 2), ("req-3", 2, 3)] {
             sequences.apply_replica_batch(vec![tagged(
                 replica_add(request_id, worker_a, vec![1, 2, 3]),

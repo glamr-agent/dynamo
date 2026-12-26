@@ -91,9 +91,8 @@ impl PendingWorkerEvents {
             }
         }
         match self.events.get_mut(&request_id) {
-            // A free supersedes an earlier prefill mark for the same booking, but not an
-            // event held for a later attempt of the same owner (attempt ids are minted in
-            // order), or that attempt's Add would find the older attempt here and drop it.
+            // A free replaces a held prefill mark, but not an event for a later attempt of its
+            // owner (ids are minted in order), or that attempt's Add would drop it.
             Some(existing) if existing.worker == worker => {
                 let older = existing.attempt.zip(attempt).is_some_and(|(held, new)| {
                     held.router_id == new.router_id && new.attempt_id < held.attempt_id
@@ -399,11 +398,8 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     self.apply_prefill_completed(&booking, decay_now, false, effects);
                 }
             }
-            // In both arms below, a worker's event for a worker or dispatch attempt other
-            // than the one booked waits like one with no booking: it may belong to a retry
-            // whose Add has yet to replace the stale mirror here. An event from a superseded
-            // attempt waits too; `take` gives a held event only to an Add of its own attempt,
-            // so it never frees or marks the retry's booking.
+            // Both arms hold an event for another worker or attempt than the booked one: a
+            // retry's Add may follow; `take` gives it only to an Add of its own attempt.
             ActiveSequenceEventData::Free => {
                 let found = self
                     .request_index
