@@ -3658,6 +3658,92 @@ mod tests {
         assert_eq!(sequences.active_request_counts()[&worker_a], 0);
     }
 
+    fn tagged(
+        mut event: ActiveSequenceEvent,
+        router_id: u64,
+        attempt_id: u64,
+    ) -> ActiveSequenceEvent {
+        event.router_id = router_id;
+        event.attempt = Some(DispatchAttempt {
+            router_id,
+            attempt_id,
+        });
+        event
+    }
+
+    #[test]
+    fn held_late_free_keeps_a_retry_mark_that_overtakes_its_add() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![1, 2, 3]),
+            99,
+            2,
+        )]);
+        sequences.apply_replica_batch(vec![
+            tagged(from_worker(replica_free("req-1", worker_a)), 99, 1),
+            tagged(from_worker(replica_mark("req-1", worker_a)), 99, 3),
+        ]);
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![4, 5, 6, 7]),
+            99,
+            3,
+        )]);
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert!(is_prefill_completed(&sequences, "req-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_event_of_another_attempt_does_not_shorten_a_retry_free_expiry() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![1, 2, 3]),
+            99,
+            2,
+        )]);
+        sequences.apply_replica_batch(vec![tagged(
+            from_worker(replica_free("req-1", worker_a)),
+            99,
+            1,
+        )]);
+        tokio::time::advance(Duration::from_secs(29)).await;
+        sequences.apply_replica_batch(vec![tagged(
+            from_worker(replica_free("req-1", worker_a)),
+            99,
+            3,
+        )]);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![4, 5, 6, 7]),
+            99,
+            3,
+        )]);
+
+        assert_eq!(sequences.request_worker("req-1"), None);
+        assert_eq!(sequences.active_request_counts()[&worker_a], 0);
+    }
+
+    #[test]
+    fn late_free_from_another_owner_keeps_a_held_retry_free() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+        // Router 7 retried the request that router 99 booked before; neither is booked here.
+        sequences.apply_replica_batch(vec![
+            tagged(from_worker(replica_free("req-1", worker_a)), 7, 1),
+            tagged(from_worker(replica_free("req-1", worker_a)), 99, 5),
+        ]);
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![1, 2, 3]),
+            7,
+            1,
+        )]);
+
+        assert_eq!(sequences.request_worker("req-1"), None);
+        assert_eq!(sequences.active_request_counts()[&worker_a], 0);
+    }
+
     #[test]
     fn worker_free_held_against_an_earlier_booking_does_not_skip_a_later_add() {
         let worker_a = WorkerWithDpRank::new(1, 0);

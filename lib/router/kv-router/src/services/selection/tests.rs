@@ -2010,7 +2010,6 @@ async fn worker_events_release_peer_load_after_router_shutdown() {
     .await
     .expect("worker free never reached both selectors");
 
-    // The worker names the booked attempt it read from the response.
     let attempt = service_a
         .select_and_reserve(reserve("target", [5, 6, 7, 8]))
         .await

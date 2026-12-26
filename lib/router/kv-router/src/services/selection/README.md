@@ -40,7 +40,8 @@ and active-sequence accounting. Keep these implementation invariants explicit:
   events without depending on the replica wire format. Delivery is best effort.
   A host passes the `attempt` from the booking response with each event; a
   selector holds an event for a different attempt of the same request, so it
-  never frees or marks the current booking.
+  never frees or marks the current booking. Only bookings and events that both
+  carry an attempt are fenced; an untagged booking takes any event for its worker.
 - **NOTE:** Output-block updates remain local. They are deliberately excluded
   from replica sync because their frequency would consume disproportionate
   network bandwidth.

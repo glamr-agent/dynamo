@@ -296,7 +296,9 @@ return it; `select` omits it. If your workers publish their own prefill-complete
 and free events with `WorkerSequenceEventPublisher`, pass the two values as
 `attempt_router_id` and `attempt_id`. Selectors then hold a late event from an
 earlier attempt of the same `selection_id`, so it cannot change the load of a
-retry booked on the same worker.
+retry booked on the same worker. This needs an attempt on both sides: a selector
+applies an event to a booking it holds without an attempt, such as one replicated
+from an older selector, whether or not the event names an attempt.
 
 A booking response may also carry a `kv_hint` when another worker of the same
 backend role holds a

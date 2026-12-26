@@ -1065,7 +1065,9 @@ class WorkerSequenceEventPublisher:
         Pass ``attempt_router_id`` and ``attempt_id`` together, from the
         ``attempt`` of the booking's selection or reservation response, so a
         router does not apply the event to a later attempt of the same request.
-        Raises ``ValueError`` when only one of them is given.
+        Only a booking that also carries an attempt is fenced: a router applies a
+        tagged event to a booking made without one. Raises ``ValueError`` when
+        only one of them is given.
         """
         ...
 

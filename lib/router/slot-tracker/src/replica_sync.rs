@@ -49,11 +49,12 @@ enum PendingWorkerEvent {
 /// request is not booked, and a prefill-completed one is booked as decoding.
 /// Each event records the booking it found here (`None` for none), so only the
 /// Add that replaces that booking takes it, and its dispatch attempt, so an Add for
-/// another attempt does not.
+/// another attempt does not. A request keeps one event per worker and attempt, so a
+/// late event of one attempt never displaces another attempt's.
 #[derive(Default)]
 pub(super) struct PendingWorkerEvents {
-    events: FxHashMap<String, HeldWorkerEvent>,
-    /// Recording order, for expiry. May hold ids already taken.
+    events: FxHashMap<String, Vec<HeldWorkerEvent>>,
+    /// Recording order, for expiry. May hold events already taken.
     order: VecDeque<(Instant, String)>,
 }
 
@@ -82,49 +83,42 @@ impl PendingWorkerEvents {
             let Some((recorded_at, request_id)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .events
-                .get(&request_id)
-                .is_some_and(|held| held.recorded_at == recorded_at)
-            {
-                self.events.remove(&request_id);
-            }
-        }
-        match self.events.get_mut(&request_id) {
-            // A free replaces a held prefill mark, but not an event for a later attempt of its
-            // owner (ids are minted in order), or that attempt's Add would drop it.
-            Some(existing) if existing.worker == worker => {
-                let older = existing.attempt.zip(attempt).is_some_and(|(held, new)| {
-                    held.router_id == new.router_id && new.attempt_id < held.attempt_id
-                });
-                if event == PendingWorkerEvent::Free && !older {
-                    existing.event = event;
-                    existing.held_against = held_against;
-                    existing.attempt = attempt;
+            if let Some(held) = self.events.get_mut(&request_id) {
+                held.retain(|held| held.recorded_at != recorded_at);
+                if held.is_empty() {
+                    self.events.remove(&request_id);
                 }
             }
-            _ => {
-                self.order.push_back((now, request_id.clone()));
-                self.events.insert(
-                    request_id,
-                    HeldWorkerEvent {
-                        worker,
-                        event,
-                        held_against,
-                        attempt,
-                        recorded_at: now,
-                    },
-                );
-            }
         }
+        let held = self.events.entry(request_id.clone()).or_default();
+        if let Some(existing) = held
+            .iter_mut()
+            .find(|held| held.worker == worker && held.attempt == attempt)
+        {
+            // A free replaces a held prefill mark of its attempt.
+            if event == PendingWorkerEvent::Free {
+                existing.event = event;
+                existing.held_against = held_against;
+            }
+            return;
+        }
+        held.push(HeldWorkerEvent {
+            worker,
+            event,
+            held_against,
+            attempt,
+            recorded_at: now,
+        });
+        self.order.push_back((now, request_id));
     }
 
     /// Take the event a booking of `request_id` on `worker` for `attempt` must honor.
-    /// When both the Add and the held event carry an attempt, they must name the same
+    /// When both the Add and a held event carry an attempt, they must name the same
     /// one, whatever booking the event was held against: an older attempt's late `Free`
     /// may have freed that booking since. Otherwise the event must have been held against
-    /// the booking the Add replaces (`replaced`, `None` for none). An event that does not
-    /// match is dropped here, so it never touches the new booking.
+    /// the booking the Add replaces (`replaced`, `None` for none). A `Free` wins over a
+    /// mark. Every held event of the request is dropped here, so none touches a later
+    /// booking.
     fn take(
         &mut self,
         request_id: &str,
@@ -136,15 +130,21 @@ impl PendingWorkerEvents {
         if self.events.is_empty() {
             return None;
         }
-        let held = self.events.remove(request_id)?;
-        let same_attempt = match (attempt, held.attempt) {
-            (Some(add), Some(event)) => add == event,
-            _ => held.held_against == replaced,
-        };
-        (held.worker == worker
-            && same_attempt
-            && now.duration_since(held.recorded_at) < PENDING_WORKER_EVENT_TTL)
-            .then_some(held.event)
+        let mut taken = None;
+        for held in self.events.remove(request_id)? {
+            let same_attempt = match (attempt, held.attempt) {
+                (Some(add), Some(event)) => add == event,
+                _ => held.held_against == replaced,
+            };
+            if held.worker == worker
+                && same_attempt
+                && now.duration_since(held.recorded_at) < PENDING_WORKER_EVENT_TTL
+                && taken != Some(PendingWorkerEvent::Free)
+            {
+                taken = Some(held.event);
+            }
+        }
+        taken
     }
 }
 
