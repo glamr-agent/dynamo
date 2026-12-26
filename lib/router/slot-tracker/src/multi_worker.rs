@@ -37,7 +37,7 @@ use super::{PotentialLoadMaps, PrefillTokenDeltas, WorkerLoadProjection};
 use crate::booking::SchedulerBookingDescriptor;
 use crate::busy::FullRankCounts;
 use crate::decode_progress::{DecodeProgress, DecodeProgressUpdate, PartialDecodeProgress};
-use crate::wire::{ActiveSequenceEvent, ActiveSequenceEventData, PrefillLoadHint};
+use crate::wire::{ActiveSequenceEvent, ActiveSequenceEventData, DispatchAttempt, PrefillLoadHint};
 use dynamo_router_protocol::attempt::AttemptId;
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerId, WorkerWithDpRank};
 
@@ -849,12 +849,22 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             },
             router_id: self.router_id,
             origin: Default::default(),
+            attempt: None,
         });
         let attempt_id = self.add_request_local(req, decay_now, lazily_register_worker)?;
-        if let Some(event) = event {
+        if let Some(mut event) = event {
+            event.attempt = Some(self.dispatch_attempt(attempt_id));
             self.enqueue_publish_event(|| event);
         }
         Ok(attempt_id)
+    }
+
+    /// The dispatch attempt peers and workers name for a booking this router made.
+    pub fn dispatch_attempt(&self, attempt_id: AttemptId) -> DispatchAttempt {
+        DispatchAttempt {
+            router_id: self.router_id,
+            attempt_id: attempt_id.get(),
+        }
     }
 
     /// The worker rank `request_id` is booked on, if any.
@@ -934,6 +944,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
+            attempt: None,
         });
     }
 
@@ -986,6 +997,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::Free,
             router_id: self.router_id,
             origin: Default::default(),
+            attempt: None,
         });
         Ok(LifecycleMutationOutcome::Applied)
     }
@@ -1096,6 +1108,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 data: ActiveSequenceEventData::Free,
                 router_id: self.router_id,
                 origin: Default::default(),
+                attempt: None,
             });
         }
         Ok(if state_changed || booking_removed {
@@ -1199,6 +1212,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
+            attempt: None,
         });
         Ok(completion)
     }
@@ -1218,6 +1232,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
+            attempt: None,
         });
     }
 
@@ -1638,7 +1653,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             };
             let attempt_id = self
                 .request_index
-                .try_insert_request(request_id.clone(), worker, None)
+                .try_insert_request(request_id.clone(), worker, None, None)
                 .map_err(|existing_worker| SequenceError::DuplicateRequest {
                     request_id: request_id.clone(),
                     worker: existing_worker,
@@ -2185,6 +2200,7 @@ mod tests {
             },
             router_id: 99,
             origin: Default::default(),
+            attempt: None,
         }
     }
 
@@ -2198,6 +2214,7 @@ mod tests {
             data: ActiveSequenceEventData::Free,
             router_id: 99,
             origin: Default::default(),
+            attempt: None,
         }
     }
 
@@ -2211,6 +2228,7 @@ mod tests {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: 99,
             origin: Default::default(),
+            attempt: None,
         }
     }
 
@@ -3576,6 +3594,49 @@ mod tests {
     }
 
     #[test]
+    fn late_worker_free_of_a_superseded_attempt_leaves_the_same_worker_retry() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+        let attempt = |attempt_id| {
+            Some(DispatchAttempt {
+                router_id: 99,
+                attempt_id,
+            })
+        };
+        let tagged = |mut event: ActiveSequenceEvent, attempt_id| {
+            event.attempt = attempt(attempt_id);
+            event
+        };
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![1, 2, 3]),
+            1,
+        )]);
+        // The owner expired attempt 1 and retried on the same worker.
+        sequences.apply_replica_batch(vec![tagged(
+            replica_add("req-1", worker_a, vec![4, 5, 6, 7]),
+            2,
+        )]);
+        let retry_blocks = sequences.active_blocks()[&worker_a];
+
+        // Attempt 1's worker `Free` arrives after the retry's Add.
+        sequences.apply_replica_batch(vec![tagged(
+            from_worker(replica_free("req-1", worker_a)),
+            1,
+        )]);
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert_eq!(sequences.active_request_counts()[&worker_a], 1);
+        assert_eq!(sequences.active_blocks()[&worker_a], retry_blocks);
+
+        sequences.apply_replica_batch(vec![tagged(
+            from_worker(replica_free("req-1", worker_a)),
+            2,
+        )]);
+        assert_eq!(sequences.request_worker("req-1"), None);
+        assert_eq!(sequences.active_request_counts()[&worker_a], 0);
+        assert_eq!(sequences.active_blocks()[&worker_a], 0);
+    }
+
+    #[test]
     fn worker_free_held_against_an_earlier_booking_does_not_skip_a_later_add() {
         let worker_a = WorkerWithDpRank::new(1, 0);
         let worker_b = WorkerWithDpRank::new(2, 0);
@@ -3936,6 +3997,7 @@ mod tests {
                     },
                     router_id: 99,
                     origin: Default::default(),
+                    attempt: None,
                 }),
                 Ok(ActiveSequenceEvent {
                     request_id: "req-1".to_string(),
@@ -3943,6 +4005,7 @@ mod tests {
                     data: ActiveSequenceEventData::Free,
                     router_id: 99,
                     origin: Default::default(),
+                    attempt: None,
                 }),
             ]),
         };
@@ -3986,6 +4049,7 @@ mod tests {
                             },
                             router_id: 99,
                             origin: Default::default(),
+                            attempt: None,
                         }),
                         Ok(ActiveSequenceEvent {
                             request_id: later.clone(),
@@ -3998,6 +4062,7 @@ mod tests {
                             },
                             router_id: 99,
                             origin: Default::default(),
+                            attempt: None,
                         }),
                     ]),
                 },
@@ -4025,6 +4090,7 @@ mod tests {
                         data: ActiveSequenceEventData::Free,
                         router_id: 99,
                         origin: Default::default(),
+                        attempt: None,
                     })]),
                 },
                 CancellationToken::new(),
@@ -4064,6 +4130,7 @@ mod tests {
                 },
                 router_id: 99,
                 origin: Default::default(),
+                attempt: None,
             })]),
         };
 
