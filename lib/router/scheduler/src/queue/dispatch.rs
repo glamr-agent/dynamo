@@ -14,6 +14,26 @@ fn unconstrained(request: &SchedulingRequest) -> bool {
         && !request.routing_constraints.has_hard_constraints()
 }
 
+/// Whether selection may place `queued` on `worker`, its load aside: the request's allow-list,
+/// routing constraints and the available workers. What a dispatch gate's target must satisfy.
+fn head_is_eligible<C: WorkerConfigLike>(
+    eligibility: &QueueEligibility,
+    workers: &watch::Receiver<HashMap<WorkerId, C>>,
+    queued: &QueuedRequest,
+    worker: WorkerWithDpRank,
+) -> bool {
+    eligibility.with_refresh(
+        &queued.request,
+        None,
+        false,
+        workers,
+        &FullRankCounts::default(),
+        false,
+        queued.eligibility_refresh.as_ref(),
+        |configs, _, base, _, _| base.validate_worker_rank(configs, worker).is_ok(),
+    )
+}
+
 /// Asks the dispatch gate about one head inside a dispatch predicate: `false` holds the head
 /// and records the earliest requested recheck still in the future; `true` stores the gate's
 /// target on the head.
@@ -21,9 +41,13 @@ fn gate_allows(
     gate: &dyn DispatchGate,
     policy_class: &str,
     queued: &QueuedRequest,
+    is_eligible: &dyn Fn(WorkerWithDpRank) -> bool,
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
-    match gate.check(&queued.dispatch_head(policy_class)) {
+    let head = queued
+        .dispatch_head(policy_class)
+        .with_eligibility(is_eligible);
+    match gate.check(&head) {
         DispatchDecision::Go {
             target,
             backend_priority,
@@ -70,31 +94,42 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
     fn prepare(&mut self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
         let gate = self.gate?;
         let mut winner = None;
-        let is_lane_head = |key, request_id: &str| {
-            (0..pending.class_count()).any(|index| {
+        let lane_head = |key, request_id: &str| {
+            (0..pending.class_count()).find_map(|index| {
                 pending
                     .keyed_head(index, key)
-                    .is_some_and(|(_, queued)| queued.request.mode.request_id() == Some(request_id))
+                    .map(|(_, queued)| queued)
+                    .filter(|queued| queued.request.mode.request_id() == Some(request_id))
             })
         };
-        gate.prepare(&is_lane_head, &mut |key, request_id, target| {
-            for index in 0..pending.class_count() {
-                let Some((class, queued)) = pending.keyed_head(index, key) else {
-                    continue;
-                };
-                if queued.request.mode.request_id() != Some(request_id) {
-                    continue;
+        let is_lane_head = |key, request_id: &str| lane_head(key, request_id).is_some();
+        let (eligibility, workers) = (self.eligibility, self.workers);
+        let is_eligible = |key, request_id: &str, worker| {
+            lane_head(key, request_id)
+                .is_some_and(|queued| head_is_eligible(eligibility, workers, queued, worker))
+        };
+        gate.prepare(
+            &is_lane_head,
+            &is_eligible,
+            &mut |key, request_id, target| {
+                for index in 0..pending.class_count() {
+                    let Some((class, queued)) = pending.keyed_head(index, key) else {
+                        continue;
+                    };
+                    if queued.request.mode.request_id() != Some(request_id) {
+                        continue;
+                    }
+                    let previous = queued.gate_target.replace(target);
+                    let fits = self.host_capacity(index, class, queued) == LaneCheck::Dispatch;
+                    queued.gate_target.set(previous);
+                    if fits {
+                        winner = Some((index, key));
+                    }
+                    return fits;
                 }
-                let previous = queued.gate_target.replace(target);
-                let fits = self.host_capacity(index, class, queued) == LaneCheck::Dispatch;
-                queued.gate_target.set(previous);
-                if fits {
-                    winner = Some((index, key));
-                }
-                return fits;
-            }
-            false
-        });
+                false
+            },
+        );
         winner
     }
 
@@ -104,8 +139,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         class: &PolicyClassConfig,
         queued: &QueuedRequest,
     ) -> LaneCheck {
+        let is_eligible = |worker| head_is_eligible(self.eligibility, self.workers, queued, worker);
         if let Some(gate) = self.gate
-            && !gate_allows(gate, &class.name, queued, self.gate_recheck_at)
+            && !gate_allows(
+                gate,
+                &class.name,
+                queued,
+                &is_eligible,
+                self.gate_recheck_at,
+            )
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
@@ -118,12 +160,19 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         class: &PolicyClassConfig,
         queued: &QueuedRequest,
     ) -> LaneCheck {
-        if !class.queueing_enabled() {
+        let request = &queued.request;
+        // A gate's target is the rank whose room the gate checked, so it is judged alone, as
+        // an exclusive selector's is, and the head does not fall back to a rank the gate did
+        // not check, with or without the class queueing on capacity.
+        let gate_named = self.gate.is_some()
+            && request.pinned_worker.is_none()
+            && queued.gate_target.get().is_some();
+        if !class.queueing_enabled() && !gate_named {
             return LaneCheck::Dispatch;
         }
-        let request = &queued.request;
         let target = queued.affinity_target();
-        let has_exclusive_target = self.eligibility.exclusive && target.is_some();
+        let exclusive = self.eligibility.exclusive || gate_named;
+        let has_exclusive_target = exclusive && target.is_some();
         let shared_answer =
             !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
         if shared_answer && let Some(room) = self.class_room[class_index] {
@@ -144,17 +193,25 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         let check = self.eligibility.with_refresh(
             request,
             target,
+            exclusive,
             self.workers,
             self.full_ranks,
             false,
             queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
-                if !all_eligible_workers_full(
-                    &self.slots.worker_load_reader(self.decay_now),
-                    configs,
-                    class.busy_thresholds,
-                    routing,
-                ) {
+                if gate_named && !routing.has_affinity_target() {
+                    // The target is ineligible now, for load or availability. The head waits
+                    // for it, or for the gate to name another, and is asked on every pass.
+                    return LaneCheck::Blocked(BlockReason::Fallback);
+                }
+                if !class.queueing_enabled()
+                    || !all_eligible_workers_full(
+                        &self.slots.worker_load_reader(self.decay_now),
+                        configs,
+                        class.busy_thresholds,
+                        routing,
+                    )
+                {
                     LaneCheck::Dispatch
                 } else if has_exclusive_target
                     && request.pinned_worker.is_none()

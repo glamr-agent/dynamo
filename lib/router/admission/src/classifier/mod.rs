@@ -395,12 +395,24 @@ pub trait RequestClassifier: Send + 'static {
 
 /// One queue head the dispatch gate is asked about. Experimental, with [`DispatchGate`]; read
 /// it through its accessors, which may grow.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct DispatchHead<'a> {
     info: RequestInfo<'a>,
     policy_class: &'a str,
     queued_at: Instant,
+    eligible: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
+}
+
+impl std::fmt::Debug for DispatchHead<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DispatchHead")
+            .field("info", &self.info)
+            .field("policy_class", &self.policy_class)
+            .field("queued_at", &self.queued_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> DispatchHead<'a> {
@@ -426,6 +438,20 @@ impl<'a> DispatchHead<'a> {
             ),
             policy_class,
             queued_at,
+            eligible: None,
+        }
+    }
+
+    /// The same head, eligible only on the ranks `is_eligible` accepts. The router sets it from
+    /// the request's allow-list, routing constraints and the available workers; a plugin's
+    /// tests set it to stand in for those.
+    pub fn with_eligibility(
+        self,
+        is_eligible: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
+    ) -> Self {
+        Self {
+            eligible: Some(is_eligible),
+            ..self
         }
     }
 
@@ -438,6 +464,7 @@ impl<'a> DispatchHead<'a> {
             info,
             policy_class,
             queued_at,
+            eligible: None,
         }
     }
 
@@ -457,6 +484,14 @@ impl<'a> DispatchHead<'a> {
     /// When the head entered the router queue, after classification.
     pub fn queued_at(&self) -> Instant {
         self.queued_at
+    }
+
+    /// Whether worker selection may place this head on `worker`: its allow-list, routing
+    /// constraints and the available workers permit the rank, which has a configuration. A
+    /// rank's load does not count; the router's own capacity check judges that after a `Go`.
+    /// A `Go` target the head may not use is not dispatched.
+    pub fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        self.eligible.is_none_or(|is_eligible| is_eligible(worker))
     }
 }
 
@@ -541,9 +576,14 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// orders each lane, so only its head can dispatch; a request behind it waits even when it
     /// would fit. Ask it before letting a queued request shape a decision, such as holding
     /// room for it. The answer can change between passes, so do not cache it.
+    ///
+    /// `is_eligible(key, request_id, worker)` answers [`DispatchHead::is_eligible`] for the
+    /// lane head `request_id`, and is `false` for a request that does not head that lane.
+    /// The host does not accept a target the head may not use.
     fn prepare(
         &self,
         _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+        _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
         _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
     }

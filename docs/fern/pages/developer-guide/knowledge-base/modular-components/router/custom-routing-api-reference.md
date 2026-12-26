@@ -244,6 +244,7 @@ Each eligible scheduling attempt, including retries, copies `8 * hashes.len()` b
 
 - `Hold` keeps the request queued until `notify`, a worker-set change, or `until`. Freed capacity alone does not re-ask, and a past `until` sets no timer. A held request still spends its class budget.
 - `Go` passes the request to Dynamo's own capacity checks; `target` becomes its soft preference unless it has a hard pin. Admission can still fail, ending the lifecycle with `Aborted`.
+- `head.is_eligible(worker)` says whether the request may run on a rank under its allow-list, routing constraints and the available workers, load aside. Name a `Go` target it accepts. Dynamo judges a `Go` target alone: while that rank is overloaded or full the request waits and the gate is asked again on every dispatch pass, so it never goes to a rank the gate did not choose.
 - Key every request the gate may hold with `set_lane_key`. An unkeyed held request sits at the front of the shared queue and blocks everything behind it.
 - A class with a zero queue limit never queues, so its requests skip the gate; the classifier sees them only from `Sent`.
 

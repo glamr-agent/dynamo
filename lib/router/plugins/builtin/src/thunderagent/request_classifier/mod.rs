@@ -260,10 +260,11 @@ impl DispatchGate for ThunderAgentGate {
             return DispatchDecision::go(None);
         };
         let capacities = self.inner.capacity_cache.snapshot();
+        let eligible = |worker| head.is_eligible(worker);
         self.inner
             .state
             .lock()
-            .check(request_id, &capacities, Instant::now())
+            .check(request_id, &capacities, Instant::now(), &eligible)
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {

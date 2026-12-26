@@ -591,6 +591,7 @@ impl DispatchGate for DuruGate {
     fn prepare(
         &self,
         is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+        is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
         can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
         let capacities = self.inner.capacity_cache.snapshot();
@@ -704,6 +705,7 @@ impl DispatchGate for DuruGate {
                     allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
                 },
+                &|worker| is_eligible(lane, id, worker),
             );
             match decision {
                 DispatchDecision::Go { target, .. } => {
@@ -754,6 +756,7 @@ impl DispatchGate for DuruGate {
                     allow_alpha_exception: force,
                     allow_timeout_force: false,
                 },
+                &|worker| head.is_eligible(worker),
             ) {
                 DispatchDecision::Go { target, .. } => DispatchDecision::Go {
                     target,
@@ -1505,7 +1508,7 @@ mod tests {
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The score exceeds alpha, but the host cannot dispatch yet.
         let mut tried = false;
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| {
             tried = true;
             false
         });
@@ -1514,14 +1517,14 @@ mod tests {
 
         tokio::time::advance(Duration::from_millis(10)).await;
         reply.observe_output_token_ids(&[0]);
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         // The cached order is still valid, but U is now 80 / 102.4.
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
             panic!("sibling work must prevent forced admission and schedule a recheck");
         };
         assert!(wake > Instant::now() && wake < Instant::now() + Duration::from_millis(90));
         tokio::time::advance(wake - Instant::now()).await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
     }
 
@@ -1543,7 +1546,7 @@ mod tests {
         )
         .unwrap();
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
             panic!("B is far below alpha and must wait with a wake");
         };
@@ -1553,7 +1556,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(10)).await;
         reply.prepare_retry();
         reply.observe_prompt_tokens(&Arc::new(vec![0; 64]));
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         // B's score falls back to its 63.2 ms lookahead: U = 30 / 63.2. The wake must follow,
         // at 63.2 ms of entitlement, rather than the crossing computed from A's old work.
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
@@ -1565,7 +1568,7 @@ mod tests {
             "{after:?}"
         );
         tokio::time::advance(after).await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
     }
 
@@ -1589,7 +1592,7 @@ mod tests {
         let b = child("b");
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The initial lookahead gives U = 10 / 63.2, too low to force admission.
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
 
         tokio::time::advance(Duration::from_millis(10)).await;
@@ -1597,7 +1600,7 @@ mod tests {
         // A's first token gives U = 20 / 3.2. Even if A generates more tokens
         // between the checks for B and C, both should qualify in this pass.
         let mut tried = 0;
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| {
             tried += 1;
             if tried == 1 {
                 reply.observe_output_token_ids(&[0; 35]);
@@ -1606,7 +1609,7 @@ mod tests {
         });
         assert_eq!(tried, 2);
         // The next pass must see the additional work, even with the same cached order.
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| {
             panic!("the root no longer qualifies")
         });
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
@@ -1638,7 +1641,7 @@ mod tests {
             Some((1000.0 * expected(100, 0.2)).round() as i32)
         );
         let check = |outputs, elapsed| {
-            gate.prepare(&|_, _| true, &mut |_, _, _| true);
+            gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
             let head =
                 DispatchHead::new(Some("b"), Some(&b), 9800, None, "default", Instant::now());
             assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
@@ -1662,7 +1665,7 @@ mod tests {
                 context_tokens: Some(171),
             })
             .await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         let score = classifier
             .inner
             .state
@@ -1807,7 +1810,7 @@ mod tests {
             "default",
             Instant::now(),
         );
-        gate.prepare(&|_, _| true, &mut |_, _, _| false);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| false);
         let DispatchDecision::Hold { until: Some(at) } = gate.check(&head) else {
             panic!("busy worker must yield a timed hold");
         };
@@ -1837,7 +1840,7 @@ mod tests {
         let a_head = DispatchHead::new(Some("a"), Some(&a), 32, None, "default", t);
         let b_head = DispatchHead::new(Some("b"), Some(&b), 32, None, "default", t);
         let mut probes = Vec::new();
-        gate.prepare(&|_, _| true, &mut |_, id, _| {
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, id, _| {
             probes.push(id.to_owned());
             id == "b"
         });
@@ -1848,7 +1851,7 @@ mod tests {
             panic!("an ordinary dispatch should not request a full recheck")
         })));
         gate.dispatched(&b_head, Some(WorkerWithDpRank::new(1, 0)));
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(&|_, _| true, &|_, _, _| true, &mut |_, _, _| true);
         assert!(matches!(gate.check(&a_head), DispatchDecision::Go { .. }));
     }
 
