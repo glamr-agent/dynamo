@@ -3618,12 +3618,13 @@ mod tests {
         )]);
         let retry_blocks = sequences.active_blocks()[&worker_a];
 
-        // Attempt 1's worker `Free` arrives after the retry's Add.
-        sequences.apply_replica_batch(vec![tagged(
-            from_worker(replica_free("req-1", worker_a)),
-            1,
-        )]);
+        // Attempt 1's worker mark and `Free` arrive after the retry's Add.
+        sequences.apply_replica_batch(vec![
+            tagged(from_worker(replica_mark("req-1", worker_a)), 1),
+            tagged(from_worker(replica_free("req-1", worker_a)), 1),
+        ]);
         assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert!(!is_prefill_completed(&sequences, "req-1"));
         assert_eq!(sequences.active_request_counts()[&worker_a], 1);
         assert_eq!(sequences.active_blocks()[&worker_a], retry_blocks);
 
@@ -3634,6 +3635,29 @@ mod tests {
         assert_eq!(sequences.request_worker("req-1"), None);
         assert_eq!(sequences.active_request_counts()[&worker_a], 0);
         assert_eq!(sequences.active_blocks()[&worker_a], 0);
+
+        // The retry's `Free` overtakes the retry's Add, and attempt 1's late `Free` follows
+        // it. That `Free` must not lose the retry's: on req-2 it frees attempt 1's mirror,
+        // which the held `Free` was waiting on; on req-3 it lands on attempt 2's mirror
+        // while attempt 3's `Free` is held.
+        for (request_id, booked, retry) in [("req-2", 1, 2), ("req-3", 2, 3)] {
+            sequences.apply_replica_batch(vec![tagged(
+                replica_add(request_id, worker_a, vec![1, 2, 3]),
+                booked,
+            )]);
+            for attempt_id in [retry, 1] {
+                sequences.apply_replica_batch(vec![tagged(
+                    from_worker(replica_free(request_id, worker_a)),
+                    attempt_id,
+                )]);
+            }
+            sequences.apply_replica_batch(vec![tagged(
+                replica_add(request_id, worker_a, vec![4, 5, 6, 7]),
+                retry,
+            )]);
+            assert_eq!(sequences.request_worker(request_id), None, "{request_id}");
+        }
+        assert_eq!(sequences.active_request_counts()[&worker_a], 0);
     }
 
     #[test]

@@ -2021,6 +2021,11 @@ async fn worker_events_release_peer_load_after_router_shutdown() {
     service_a.shutdown().await;
     drop(service_a);
 
+    // A superseded attempt's `Free` leaves the mirror only if the replicated Add carried
+    // the attempt.
+    let mut superseded = attempt.unwrap();
+    superseded.attempt_id += 1;
+    worker.free("target", Some(superseded)).unwrap();
     worker.mark_prefill_completed("target", attempt).unwrap();
     wait_for_service_load(&service_b, 1, 1, 0).await;
     worker.free("target", attempt).unwrap();

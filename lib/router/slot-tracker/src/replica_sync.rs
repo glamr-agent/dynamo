@@ -91,9 +91,14 @@ impl PendingWorkerEvents {
             }
         }
         match self.events.get_mut(&request_id) {
-            // A free supersedes an earlier prefill mark for the same booking.
+            // A free supersedes an earlier prefill mark for the same booking, but not an
+            // event held for a later attempt of the same owner (attempt ids are minted in
+            // order), or that attempt's Add would find the older attempt here and drop it.
             Some(existing) if existing.worker == worker => {
-                if event == PendingWorkerEvent::Free {
+                let older = existing.attempt.zip(attempt).is_some_and(|(held, new)| {
+                    held.router_id == new.router_id && new.attempt_id < held.attempt_id
+                });
+                if event == PendingWorkerEvent::Free && !older {
                     existing.event = event;
                     existing.held_against = held_against;
                     existing.attempt = attempt;
@@ -115,9 +120,12 @@ impl PendingWorkerEvents {
         }
     }
 
-    /// Take the event a booking of `request_id` on `worker` for `attempt` must honor,
-    /// given the booking its Add replaces (`None` for none). An event from a superseded
-    /// attempt is dropped here, so it never touches the new booking.
+    /// Take the event a booking of `request_id` on `worker` for `attempt` must honor.
+    /// When both the Add and the held event carry an attempt, they must name the same
+    /// one, whatever booking the event was held against: an older attempt's late `Free`
+    /// may have freed that booking since. Otherwise the event must have been held against
+    /// the booking the Add replaces (`replaced`, `None` for none). An event that does not
+    /// match is dropped here, so it never touches the new booking.
     fn take(
         &mut self,
         request_id: &str,
@@ -130,9 +138,12 @@ impl PendingWorkerEvents {
             return None;
         }
         let held = self.events.remove(request_id)?;
+        let same_attempt = match (attempt, held.attempt) {
+            (Some(add), Some(event)) => add == event,
+            _ => held.held_against == replaced,
+        };
         (held.worker == worker
-            && held.held_against == replaced
-            && attempts_agree(attempt, held.attempt)
+            && same_attempt
             && now.duration_since(held.recorded_at) < PENDING_WORKER_EVENT_TTL)
             .then_some(held.event)
     }
@@ -391,7 +402,8 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             // In both arms below, a worker's event for a worker or dispatch attempt other
             // than the one booked waits like one with no booking: it may belong to a retry
             // whose Add has yet to replace the stale mirror here. An event from a superseded
-            // attempt waits too, and no Add takes it, so it never frees the retry's booking.
+            // attempt waits too; `take` gives a held event only to an Add of its own attempt,
+            // so it never frees or marks the retry's booking.
             ActiveSequenceEventData::Free => {
                 let found = self
                     .request_index
