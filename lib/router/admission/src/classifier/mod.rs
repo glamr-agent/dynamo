@@ -403,6 +403,7 @@ pub struct DispatchHead<'a> {
     queued_at: Instant,
     eligible: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
     overloaded: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
+    restricted: bool,
 }
 
 impl std::fmt::Debug for DispatchHead<'_> {
@@ -441,21 +442,25 @@ impl<'a> DispatchHead<'a> {
             queued_at,
             eligible: None,
             overloaded: None,
+            restricted: false,
         }
     }
 
     /// The same head, eligible only on the ranks `is_eligible` accepts, and refused for load
     /// on the ranks `is_overloaded` accepts. The router sets both from the request's
     /// allow-list, routing constraints, the available workers and the host's load view; a
-    /// plugin's tests set them to stand in for those.
+    /// plugin's tests set them to stand in for those. `restricted` is
+    /// [`Self::is_restricted`].
     pub fn with_eligibility(
         self,
         is_eligible: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
         is_overloaded: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
+        restricted: bool,
     ) -> Self {
         Self {
             eligible: Some(is_eligible),
             overloaded: Some(is_overloaded),
+            restricted,
             ..self
         }
     }
@@ -471,6 +476,7 @@ impl<'a> DispatchHead<'a> {
             queued_at,
             eligible: None,
             overloaded: None,
+            restricted: false,
         }
     }
 
@@ -498,6 +504,14 @@ impl<'a> DispatchHead<'a> {
     /// A `Go` target the head may not use is not dispatched.
     pub fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
         self.eligible.is_none_or(|is_eligible| is_eligible(worker))
+    }
+
+    /// Whether the request limits its own ranks: an allow-list, hard routing constraints, or
+    /// an available set narrowed for it. When false, [`Self::is_eligible`] refuses only the
+    /// ranks the router makes unavailable to every request, so a gate may answer a question
+    /// about the whole pool without asking it rank by rank.
+    pub fn is_restricted(&self) -> bool {
+        self.restricted
     }
 
     /// Whether the router refuses `worker` as this head's `Go` target for load right now: the

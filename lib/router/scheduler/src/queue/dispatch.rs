@@ -52,6 +52,15 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
             .as_deref()
     }
 
+    /// Whether the request limits its own ranks beyond the available workers every request
+    /// shares: what `DispatchHead::is_restricted` reports.
+    fn is_restricted(&self) -> bool {
+        let request = &self.queued.request;
+        request.allowed_worker_ids.is_some()
+            || request.routing_constraints.has_hard_constraints()
+            || self.queued.eligibility_refresh.is_some()
+    }
+
     /// Whether selection may place the head on `worker`, its load aside: the request's
     /// allow-list, routing constraints and the available workers.
     // The configs are borrowed per rank, not across the gate's call: a gate's capacity
@@ -90,11 +99,13 @@ fn gate_allows(
     queued: &QueuedRequest,
     is_eligible: &dyn Fn(WorkerWithDpRank) -> bool,
     is_overloaded: &dyn Fn(WorkerWithDpRank) -> bool,
+    restricted: bool,
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
-    let head = queued
-        .dispatch_head(policy_class)
-        .with_eligibility(is_eligible, is_overloaded);
+    let head =
+        queued
+            .dispatch_head(policy_class)
+            .with_eligibility(is_eligible, is_overloaded, restricted);
     match gate.check(&head) {
         DispatchDecision::Go {
             target,
@@ -229,6 +240,7 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
                 queued,
                 &|worker| head.is_eligible(worker),
                 &|worker| self.is_overloaded(&head, worker),
+                head.is_restricted(),
                 self.gate_recheck_at,
             ) {
                 return LaneCheck::Blocked(BlockReason::Gate);

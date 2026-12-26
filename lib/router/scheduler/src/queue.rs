@@ -3461,10 +3461,10 @@ mod tests {
     }
 
     /// Names `self.0` for every head and records which of workers 0 and 1 the head may use,
-    /// and whether the host refuses worker 1 for load.
+    /// whether the host refuses worker 1 for load, and whether the head is restricted.
     struct EligibilityGate(
         WorkerWithDpRank,
-        parking_lot::Mutex<Vec<(bool, bool, bool)>>,
+        parking_lot::Mutex<Vec<(bool, bool, bool, bool)>>,
     );
 
     impl DispatchGate for EligibilityGate {
@@ -3473,6 +3473,7 @@ mod tests {
                 head.is_eligible(WorkerWithDpRank::new(0, 0)),
                 head.is_eligible(WorkerWithDpRank::new(1, 0)),
                 head.is_overloaded(WorkerWithDpRank::new(1, 0)),
+                head.is_restricted(),
             ));
             DispatchDecision::go(Some(self.0))
         }
@@ -3496,7 +3497,7 @@ mod tests {
         request.allowed_worker_ids = Some(HashSet::from([1]));
         prepared_queue.queue.enqueue(request).await;
         assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
-        assert_eq!(gate.1.lock().last(), Some(&(false, true, false)));
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
 
         // The gate's target is overloaded, and the gate is told so. Selection would pick
         // worker 0, whose room the gate did not check, so the head waits.
@@ -3508,7 +3509,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(prepared_queue.queue.pending_count(), 1);
-        assert_eq!(gate.1.lock().last(), Some(&(true, true, true)));
+        assert_eq!(gate.1.lock().last(), Some(&(true, true, true, false)));
     }
 
     /// A gate that holds every head without a deadline and counts how often it is asked.

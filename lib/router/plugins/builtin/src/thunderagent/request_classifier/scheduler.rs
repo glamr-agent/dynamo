@@ -146,6 +146,11 @@ pub(crate) trait HeadRanks {
     fn is_overloaded(&self, _worker: WorkerWithDpRank) -> bool {
         false
     }
+
+    /// Whether the head limits its own ranks, so a pool-wide answer is not its answer.
+    fn is_restricted(&self) -> bool {
+        true
+    }
 }
 
 /// A plain predicate: eligibility alone, with no rank refused for load.
@@ -162,6 +167,10 @@ impl HeadRanks for DispatchHead<'_> {
 
     fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
         DispatchHead::is_overloaded(self, worker)
+    }
+
+    fn is_restricted(&self) -> bool {
+        DispatchHead::is_restricted(self)
     }
 }
 
@@ -406,7 +415,7 @@ impl<M> State<M> {
                 eligible,
             ) {
                 Some(worker) => go(Some(worker)),
-                None if !self.sizes_a_rank(capacities, eligible) => go(None),
+                None if !self.sizes_a_rank(capacities, ranks) => go(None),
                 None => hold(),
             };
         }
@@ -444,9 +453,11 @@ impl<M> State<M> {
         {
             return go(Some(worker));
         }
-        if pinned_worker.is_none() && !self.sizes_a_rank(capacities, eligible) {
+        if pinned_worker.is_none() && ranks.is_restricted() && !self.sizes_a_rank(capacities, ranks)
+        {
             // No rank the head may use has a capacity card: as with none at all, nothing
-            // can be sized, so nothing is held.
+            // can be sized, so nothing is held. An unrestricted head shares the pool-wide
+            // answer above, so the held path asks no rank.
             return go(None);
         }
         if forced {
@@ -458,16 +469,16 @@ impl<M> State<M> {
         hold()
     }
 
-    /// Whether some live rank `eligible` accepts has a capacity card to size room on. Stops
-    /// at the first one, which for a head without restrictions is the first live rank.
-    fn sizes_a_rank(
-        &self,
-        capacities: &WorkerCapacitySnapshot,
-        eligible: &dyn Fn(WorkerWithDpRank) -> bool,
-    ) -> bool {
+    /// Whether some live rank the head may use has a capacity card to size room on. For a head
+    /// without restrictions that is the pool-wide answer; otherwise the walk stops at the
+    /// first such rank.
+    fn sizes_a_rank(&self, capacities: &WorkerCapacitySnapshot, ranks: &dyn HeadRanks) -> bool {
+        if !ranks.is_restricted() {
+            return capacities.has_usable_capacity();
+        }
         capacities
             .iter()
-            .any(|(worker, _)| capacities.is_live(worker) && eligible(worker))
+            .any(|(worker, _)| capacities.is_live(worker) && ranks.is_eligible(worker))
     }
 
     /// Where a forced dispatch goes: the rank with the most decayed room among those the
