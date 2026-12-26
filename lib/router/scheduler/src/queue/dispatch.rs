@@ -3,6 +3,8 @@
 
 //! Dispatching queued requests: which lane heads may go now, and the drain that admits them.
 
+use std::cell::OnceCell;
+
 use super::*;
 
 /// Whether a head's eligible ranks are the class's: no pin, caller allow-list, or
@@ -14,24 +16,69 @@ fn unconstrained(request: &SchedulingRequest) -> bool {
         && !request.routing_constraints.has_hard_constraints()
 }
 
-/// Whether selection may place `queued` on `worker`, its load aside: the request's allow-list,
-/// routing constraints and the available workers. What a dispatch gate's target must satisfy.
-fn head_is_eligible<C: WorkerConfigLike>(
-    eligibility: &QueueEligibility,
-    workers: &watch::Receiver<HashMap<WorkerId, C>>,
-    queued: &QueuedRequest,
-    worker: WorkerWithDpRank,
-) -> bool {
-    eligibility.with_refresh(
-        &queued.request,
-        None,
-        false,
-        workers,
-        &FullRankCounts::default(),
-        false,
-        queued.eligibility_refresh.as_ref(),
-        |configs, _, base, _, _| base.validate_worker_rank(configs, worker).is_ok(),
-    )
+/// The ranks a dispatch gate may name for one queued head. The available workers, after any
+/// eligibility refresh, and the overloaded set are resolved at most once per gate question,
+/// when the gate first asks about a rank, so its per-rank questions are set and allow-list
+/// lookups.
+struct HeadRanks<'q, C> {
+    queued: &'q QueuedRequest,
+    workers: &'q watch::Receiver<HashMap<WorkerId, C>>,
+    eligibility: &'q QueueEligibility,
+    available: OnceCell<Option<Arc<WorkerIdSet>>>,
+    overloaded: OnceCell<Option<Arc<HashSet<WorkerId>>>>,
+}
+
+impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
+    fn new(
+        eligibility: &'q QueueEligibility,
+        workers: &'q watch::Receiver<HashMap<WorkerId, C>>,
+        queued: &'q QueuedRequest,
+    ) -> Self {
+        Self {
+            queued,
+            workers,
+            eligibility,
+            available: OnceCell::new(),
+            overloaded: OnceCell::new(),
+        }
+    }
+
+    fn available(&self) -> Option<&WorkerIdSet> {
+        self.available
+            .get_or_init(|| {
+                self.eligibility
+                    .available_workers(self.queued.eligibility_refresh.as_ref())
+            })
+            .as_deref()
+    }
+
+    /// Whether selection may place the head on `worker`, its load aside: the request's
+    /// allow-list, routing constraints and the available workers.
+    // The configs are borrowed per rank, not across the gate's call: a gate's capacity
+    // provider may read the same watch.
+    fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        self.queued
+            .request
+            .eligibility()
+            .with_available_workers(self.available())
+            .validate_worker_rank(&self.workers.borrow(), worker)
+            .is_ok()
+    }
+
+    /// Whether `host_capacity` would refuse `worker` as the head's gate target now: the rule
+    /// `QueueEligibility::with_refresh` applies to an exclusive target.
+    fn is_overloaded(&self, full_ranks: &FullRankCounts, worker: WorkerWithDpRank) -> bool {
+        let overloaded = self
+            .overloaded
+            .get_or_init(|| self.eligibility.overloaded_workers());
+        !self
+            .queued
+            .request
+            .eligibility_with_overloaded(overloaded.as_deref())
+            .with_available_workers(self.available())
+            .with_full_worker_ranks(full_ranks)
+            .affinity_target_is_eligible(&self.workers.borrow(), worker.into())
+    }
 }
 
 /// Asks the dispatch gate about one head inside a dispatch predicate: `false` holds the head
@@ -42,11 +89,12 @@ fn gate_allows(
     policy_class: &str,
     queued: &QueuedRequest,
     is_eligible: &dyn Fn(WorkerWithDpRank) -> bool,
+    is_overloaded: &dyn Fn(WorkerWithDpRank) -> bool,
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
     let head = queued
         .dispatch_head(policy_class)
-        .with_eligibility(is_eligible);
+        .with_eligibility(is_eligible, is_overloaded);
     match gate.check(&head) {
         DispatchDecision::Go {
             target,
@@ -81,17 +129,35 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
     reject: Option<&'a RejectThresholdsProvider>,
-    full_ranks: &'a mut FullRankCounts,
+    full_ranks: RefCell<&'a mut FullRankCounts>,
     /// Whether this pass has recorded `full_ranks` yet.
-    full_ranks_fresh: bool,
+    full_ranks_fresh: Cell<bool>,
     /// Per class, the room answer its unconstrained heads share; all None as the pass starts.
-    class_room: &'a mut [Option<bool>],
+    class_room: &'a [Cell<Option<bool>>],
     decay_now: Instant,
 }
 
-impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C> {
+impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P, C> {
+    /// The ranks past the host's reject thresholds, recorded at most once per pass, when a
+    /// check first needs them.
+    fn fresh_full_ranks(&self) -> std::cell::Ref<'_, &'a mut FullRankCounts> {
+        if !self.full_ranks_fresh.replace(true) {
+            let mut counts = self.full_ranks.borrow_mut();
+            let rejecting = reset_full_ranks(&mut counts, reject_limits(self.reject));
+            if let Some(full_ranks) = rejecting {
+                self.slots
+                    .record_full_worker_ranks_at(self.decay_now, full_ranks);
+            }
+        }
+        self.full_ranks.borrow()
+    }
+
+    fn is_overloaded(&self, head: &HeadRanks<'_, C>, worker: WorkerWithDpRank) -> bool {
+        head.is_overloaded(&self.fresh_full_ranks(), worker)
+    }
+
     /// Ask the gate which keyed lane may run. The drain alone wakes the chosen lane.
-    fn prepare(&mut self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
+    fn prepare(&self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
         let gate = self.gate?;
         let mut winner = None;
         let lane_head = |key, request_id: &str| {
@@ -103,14 +169,30 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             })
         };
         let is_lane_head = |key, request_id: &str| lane_head(key, request_id).is_some();
-        let (eligibility, workers) = (self.eligibility, self.workers);
+        // A gate asks about one head's ranks in a row, so the last head asked is kept
+        // resolved rather than looked up and resolved again for every rank.
+        let last_head = RefCell::new(None::<(LaneKey, String, Option<HeadRanks<'_, C>>)>);
+        let ask_head = |key: LaneKey, request_id: &str, ask: &dyn Fn(&HeadRanks<'_, C>) -> bool| {
+            let mut last = last_head.borrow_mut();
+            if !matches!(&*last, Some((last_key, id, _)) if *last_key == key && id == request_id) {
+                let head = lane_head(key, request_id)
+                    .map(|queued| HeadRanks::new(self.eligibility, self.workers, queued));
+                *last = Some((key, request_id.to_owned(), head));
+            }
+            last.as_ref()
+                .and_then(|(_, _, head)| head.as_ref())
+                .is_some_and(ask)
+        };
         let is_eligible = |key, request_id: &str, worker| {
-            lane_head(key, request_id)
-                .is_some_and(|queued| head_is_eligible(eligibility, workers, queued, worker))
+            ask_head(key, request_id, &|head| head.is_eligible(worker))
+        };
+        let is_overloaded = |key, request_id: &str, worker| {
+            ask_head(key, request_id, &|head| self.is_overloaded(head, worker))
         };
         gate.prepare(
             &is_lane_head,
             &is_eligible,
+            &is_overloaded,
             &mut |key, request_id, target| {
                 for index in 0..pending.class_count() {
                     let Some((class, queued)) = pending.keyed_head(index, key) else {
@@ -134,28 +216,29 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
     }
 
     fn check(
-        &mut self,
+        &self,
         class_index: usize,
         class: &PolicyClassConfig,
         queued: &QueuedRequest,
     ) -> LaneCheck {
-        let is_eligible = |worker| head_is_eligible(self.eligibility, self.workers, queued, worker);
-        if let Some(gate) = self.gate
-            && !gate_allows(
+        if let Some(gate) = self.gate {
+            let head = HeadRanks::new(self.eligibility, self.workers, queued);
+            if !gate_allows(
                 gate,
                 &class.name,
                 queued,
-                &is_eligible,
+                &|worker| head.is_eligible(worker),
+                &|worker| self.is_overloaded(&head, worker),
                 self.gate_recheck_at,
-            )
-        {
-            return LaneCheck::Blocked(BlockReason::Gate);
+            ) {
+                return LaneCheck::Blocked(BlockReason::Gate);
+            }
         }
         self.host_capacity(class_index, class, queued)
     }
 
     fn host_capacity(
-        &mut self,
+        &self,
         class_index: usize,
         class: &PolicyClassConfig,
         queued: &QueuedRequest,
@@ -175,27 +258,25 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         let has_exclusive_target = exclusive && target.is_some();
         let shared_answer =
             !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
-        if shared_answer && let Some(room) = self.class_room[class_index] {
+        if shared_answer && let Some(room) = self.class_room[class_index].get() {
             return if room {
                 LaneCheck::Dispatch
             } else {
                 LaneCheck::Blocked(BlockReason::SharedCapacity)
             };
         }
-        if has_exclusive_target && !self.full_ranks_fresh {
-            let rejecting = reset_full_ranks(self.full_ranks, reject_limits(self.reject));
-            if let Some(full_ranks) = rejecting {
-                self.slots
-                    .record_full_worker_ranks_at(self.decay_now, full_ranks);
-            }
-            self.full_ranks_fresh = true;
-        }
+        // Full ranks narrow only an exclusive target; otherwise the counts go unread.
+        let full_ranks = if has_exclusive_target {
+            self.fresh_full_ranks()
+        } else {
+            self.full_ranks.borrow()
+        };
         let check = self.eligibility.with_refresh(
             request,
             target,
             exclusive,
             self.workers,
-            self.full_ranks,
+            &full_ranks,
             false,
             queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
@@ -227,7 +308,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             },
         );
         if shared_answer {
-            self.class_room[class_index] = Some(check == LaneCheck::Dispatch);
+            self.class_room[class_index].set(Some(check == LaneCheck::Dispatch));
             if check == LaneCheck::Blocked(BlockReason::Capacity) {
                 // Every unconstrained head of the class shares this refusal, so the queue
                 // probes one of them on the next capacity change.
@@ -289,9 +370,9 @@ impl<
             gate,
             gate_recheck_at: &gate_recheck_at,
             reject: self.reject_thresholds.as_ref(),
-            full_ranks: &mut self.gate_full_ranks,
-            full_ranks_fresh: false,
-            class_room: &mut self.class_room,
+            full_ranks: RefCell::new(&mut self.gate_full_ranks),
+            full_ranks_fresh: Cell::new(false),
+            class_room: Cell::from_mut(&mut self.class_room[..]).as_slice_of_cells(),
             decay_now,
         };
         let result = ask(&mut self.pending, &mut pass, self.head_refresher.as_ref());

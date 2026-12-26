@@ -122,6 +122,7 @@ impl RequestClassifier for ContractClassifier {
                 &self,
                 is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+                _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {

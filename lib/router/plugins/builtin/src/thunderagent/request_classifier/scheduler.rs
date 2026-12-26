@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 
-use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
+use dynamo_kv_router::plugins::experimental::dispatch_gate::{DispatchDecision, DispatchHead};
 use dynamo_kv_router::plugins::request_classifier::*;
 use tokio::time::Instant;
 
@@ -135,6 +135,34 @@ pub(crate) struct StateTelemetry {
 struct PauseCandidates {
     acting: Vec<(usize, String)>,
     reasoning: Vec<(usize, String)>,
+}
+
+/// The ranks one queue head may be placed on, as the router reports them.
+pub(crate) trait HeadRanks {
+    /// Whether selection may place the head on `worker`, its load aside.
+    fn is_eligible(&self, worker: WorkerWithDpRank) -> bool;
+
+    /// Whether the router refuses `worker` as the head's target for load now.
+    fn is_overloaded(&self, _worker: WorkerWithDpRank) -> bool {
+        false
+    }
+}
+
+/// A plain predicate: eligibility alone, with no rank refused for load.
+impl<F: Fn(WorkerWithDpRank) -> bool> HeadRanks for F {
+    fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        self(worker)
+    }
+}
+
+impl HeadRanks for DispatchHead<'_> {
+    fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        DispatchHead::is_eligible(self, worker)
+    }
+
+    fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+        DispatchHead::is_overloaded(self, worker)
+    }
 }
 
 pub(crate) struct AdmissionOptions {
@@ -260,7 +288,7 @@ impl<M> State<M> {
     }
 
     /// Whether the queue head `request_id` may dispatch now, and where it should go: only to a
-    /// rank `eligible` accepts. Settles the retention deadlines that have passed first, once,
+    /// rank `ranks` accepts. Settles the retention deadlines that have passed first, once,
     /// so the charges it sizes room from are current; otherwise it changes nothing, and the
     /// same question gets the same answer until the ledger changes.
     pub(crate) fn check(
@@ -268,7 +296,7 @@ impl<M> State<M> {
         request_id: &str,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-        eligible: &dyn Fn(WorkerWithDpRank) -> bool,
+        ranks: &dyn HeadRanks,
     ) -> DispatchDecision {
         self.check_with_policy(
             request_id,
@@ -279,7 +307,7 @@ impl<M> State<M> {
                 allow_alpha_exception: false,
                 allow_timeout_force: true,
             },
-            eligible,
+            ranks,
         )
     }
 
@@ -287,7 +315,7 @@ impl<M> State<M> {
     /// ceiling (so initial admissions share resume headroom when established programs wait),
     /// optionally permits an alpha admission exception when normal capacity fails, and
     /// controls whether `resume_timeout_seconds` forces admission. A target, forced or not,
-    /// is a rank `eligible` accepts, so the room checked is where the request can go; an
+    /// is a rank `ranks` accepts, so the room checked is where the request can go; an
     /// explicit hard pin is the router's to validate.
     pub(crate) fn check_with_policy(
         &mut self,
@@ -295,8 +323,9 @@ impl<M> State<M> {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
         options: AdmissionOptions,
-        eligible: &dyn Fn(WorkerWithDpRank) -> bool,
+        ranks: &dyn HeadRanks,
     ) -> DispatchDecision {
+        let eligible = &|worker| ranks.is_eligible(worker);
         self.expire_retained_programs(now);
         let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
@@ -315,7 +344,7 @@ impl<M> State<M> {
         if request.session_final {
             return go(program
                 .and_then(|program| program.assigned_worker)
-                .filter(|worker| capacities.is_live(*worker) && eligible(*worker)));
+                .filter(|worker| capacities.is_live(*worker) && ranks.is_eligible(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
         let forced_by_timeout = options.allow_timeout_force && now >= forced_at;
@@ -359,13 +388,13 @@ impl<M> State<M> {
                     return hold();
                 }
             }
-            if request.pinned_worker.is_some() || assigned.is_none_or(eligible) {
+            if request.pinned_worker.is_some() || assigned.is_some_and(eligible) {
                 return go(assigned);
             }
-            // This turn may not use the program's rank, so the program moves and needs room
-            // where it goes.
+            // This turn may not use the program's rank, or the rank is gone, so the program
+            // moves and needs room where it goes.
             if forced {
-                return go(self.most_decayed_room(capacities, now, eligible));
+                return go(self.forced_target(capacities, now, ranks));
             }
             let required = self.buffered_program_tokens(program);
             return match self.fit_worker(
@@ -377,6 +406,7 @@ impl<M> State<M> {
                 eligible,
             ) {
                 Some(worker) => go(Some(worker)),
+                None if !self.sizes_a_rank(capacities, eligible) => go(None),
                 None => hold(),
             };
         }
@@ -414,14 +444,45 @@ impl<M> State<M> {
         {
             return go(Some(worker));
         }
+        if pinned_worker.is_none() && !self.sizes_a_rank(capacities, eligible) {
+            // No rank the head may use has a capacity card: as with none at all, nothing
+            // can be sized, so nothing is held.
+            return go(None);
+        }
         if forced {
             // Waited long enough or authorized by alpha exception: dispatch onto the pin,
             // else the rank with the most room once acting programs' tokens have decayed.
-            let target =
-                pinned_worker.or_else(|| self.most_decayed_room(capacities, now, eligible));
+            let target = pinned_worker.or_else(|| self.forced_target(capacities, now, ranks));
             return go(target);
         }
         hold()
+    }
+
+    /// Whether some live rank `eligible` accepts has a capacity card to size room on. Stops
+    /// at the first one, which for a head without restrictions is the first live rank.
+    fn sizes_a_rank(
+        &self,
+        capacities: &WorkerCapacitySnapshot,
+        eligible: &dyn Fn(WorkerWithDpRank) -> bool,
+    ) -> bool {
+        capacities
+            .iter()
+            .any(|(worker, _)| capacities.is_live(worker) && eligible(worker))
+    }
+
+    /// Where a forced dispatch goes: the rank with the most decayed room among those the
+    /// router takes now, so forcing does not wait on a rank refused for load. When the router
+    /// refuses every eligible rank, the eligible rank with the most decayed room.
+    fn forced_target(
+        &self,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        ranks: &dyn HeadRanks,
+    ) -> Option<WorkerWithDpRank> {
+        self.most_decayed_room(capacities, now, &|worker| {
+            ranks.is_eligible(worker) && !ranks.is_overloaded(worker)
+        })
+        .or_else(|| self.most_decayed_room(capacities, now, &|worker| ranks.is_eligible(worker)))
     }
 
     pub(crate) fn next_retention_expiry(&self) -> Option<Instant> {
@@ -775,20 +836,25 @@ impl<M> State<M> {
         capacities: &WorkerCapacitySnapshot,
         ceiling: f64,
     ) -> bool {
-        let Some(pool) = capacities
+        self.decode_pool_room(capacities, ceiling)
+            .is_none_or(|room| required <= room)
+    }
+
+    /// The tokens the decode pool behind a prefill hop has left under `ceiling` after every
+    /// booked charge, or None when the snapshot has no decode pool or it reports no capacity.
+    fn decode_pool_room(&self, capacities: &WorkerCapacitySnapshot, ceiling: f64) -> Option<usize> {
+        let pool = capacities
             .decode_pool()
-            .filter(|pool| pool.kv_capacity_tokens() > 0)
-        else {
-            return true;
-        };
+            .filter(|pool| pool.kv_capacity_tokens() > 0)?;
         let limit = scale_tokens(
             usize::try_from(pool.kv_capacity_tokens()).unwrap_or(usize::MAX),
             ceiling,
         );
-        self.normal_usage
+        let booked = self
+            .normal_usage
             .values()
-            .fold(required, |total, used| total.saturating_add(*used))
-            <= limit
+            .fold(0usize, |total, used| total.saturating_add(*used));
+        Some(limit.saturating_sub(booked))
     }
 
     /// The live eligible rank with the most room once its acting programs' tokens have decayed.
@@ -1056,10 +1122,16 @@ impl<M> State<M> {
                 .then_with(|| left.cmp(right))
         });
 
+        // Resumed programs also go on to the decode pool behind a prefill hop, so they share
+        // its room as new admissions do.
         let total_capacity = remaining
             .iter()
             .map(|(_, available)| *available)
-            .fold(0usize, usize::saturating_add);
+            .fold(0usize, usize::saturating_add)
+            .min(
+                self.decode_pool_room(capacities, ceiling)
+                    .unwrap_or(usize::MAX),
+            );
         let mut cumulative = 0usize;
         let mut selected = paused
             .into_iter()
@@ -1596,6 +1668,48 @@ mod tests {
             state.check("a2", &caps, now, &only(&[3])),
             DispatchDecision::Hold { .. }
         ));
+        // So does a program whose rank was removed.
+        let without_1 = capacities(&[(2, 1_000), (3, 400)]);
+        assert_eq!(
+            state.check("a2", &without_1, now, &any),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        assert!(matches!(
+            state.check("a2", &without_1, now, &only(&[3])),
+            DispatchDecision::Hold { .. }
+        ));
+
+        // No rank the head may use has a card, so nothing can be sized and nothing is held.
+        register(&mut state, "b1", "b", 400, now);
+        assert_eq!(
+            state.check("b1", &caps, now, &only(&[4])),
+            DispatchDecision::go(None)
+        );
+
+        // A forced dispatch skips a rank the router refuses for load, unless it refuses all.
+        struct Refusing(&'static [u64]);
+        impl HeadRanks for Refusing {
+            fn is_eligible(&self, _: WorkerWithDpRank) -> bool {
+                true
+            }
+            fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+                self.0.contains(&worker.worker_id)
+            }
+        }
+        let forced = now + Duration::from_secs(60);
+        register(&mut state, "c1", "c", 2_000, now);
+        assert_eq!(
+            state.check("c1", &caps, forced, &any),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        assert_eq!(
+            state.check("c1", &caps, forced, &Refusing(&[2])),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        assert_eq!(
+            state.check("c1", &caps, forced, &Refusing(&[1, 2, 3])),
+            DispatchDecision::go(Some(worker(2)))
+        );
     }
 
     #[test]
@@ -1913,7 +2027,11 @@ mod tests {
         assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
-        // b finishes its session: room returns and a resumes in the same reconcile.
+        // b finishes its session and room returns on the rank. On a prefill hop whose decode
+        // pool has 0.8 * 500 = 400 tokens of resume room, a's 500 does not fit there.
+        let tight = capacities(&[(1, 1_000)]).with_decode_pool(Some(
+            dynamo_kv_router::plugins::request_classifier::DecodePoolCapacity::new(1, 500),
+        ));
         state
             .register(
                 RequestRegistration::new("b2".into(), "b".into(), 1, request_progress(1), true),
@@ -1921,12 +2039,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            state.check("b2", &caps, now, &any),
+            state.check("b2", &tight, now, &any),
             DispatchDecision::go(Some(worker(1)))
         );
-        state.dispatched("b2", Some(worker(1)), &caps, now);
-        complete(&mut state, "b2", worker(1), 1, &caps, now);
+        state.dispatched("b2", Some(worker(1)), &tight, now);
+        complete(&mut state, "b2", worker(1), 1, &tight, now);
         assert!(!state.programs.contains_key("b"));
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+
+        // Without that limit, a resumes in the next reconcile.
+        register(&mut state, "c1", "c", 1, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.programs["a"].assigned_worker, Some(worker(1)));
 

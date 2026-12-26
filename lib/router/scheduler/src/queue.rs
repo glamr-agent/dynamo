@@ -250,6 +250,23 @@ struct QueueEligibility {
 }
 
 impl QueueEligibility {
+    /// The available workers, narrowed by the request's eligibility refresh when it has one.
+    fn available_workers(
+        &self,
+        refresh: Option<&crate::types::RequestEligibilityRefresh>,
+    ) -> Option<Arc<WorkerIdSet>> {
+        match (refresh, self.available.as_ref()) {
+            (None, provider) => provider.and_then(|ids| ids.get()),
+            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
+            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
+        }
+    }
+
+    /// The host's overloaded workers now.
+    fn overloaded_workers(&self) -> Option<Arc<HashSet<WorkerId>>> {
+        self.overloaded.as_ref().and_then(|provider| provider())
+    }
+
     /// `affinity_target` is the one `request` selects under: its own, or for a queued head
     /// the dispatch gate's. `exclusive` narrows eligibility to it while it is eligible: the
     /// selector's own setting, or for a dispatch check a target the gate named.
@@ -271,14 +288,10 @@ impl QueueEligibility {
             Option<&Arc<HashSet<WorkerId>>>,
         ) -> R,
     ) -> R {
-        let available = match (refresh, self.available.as_ref()) {
-            (None, provider) => provider.and_then(|ids| ids.get()),
-            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
-            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
-        };
+        let available = self.available_workers(refresh);
         let narrows = exclusive && affinity_target.is_some();
         let overloaded = if selection || narrows {
-            self.overloaded.as_ref().and_then(|provider| provider())
+            self.overloaded_workers()
         } else {
             None
         };
@@ -3447,14 +3460,19 @@ mod tests {
         }
     }
 
-    /// Names `self.0` for every head and records which of workers 0 and 1 the head may use.
-    struct EligibilityGate(WorkerWithDpRank, parking_lot::Mutex<Vec<(bool, bool)>>);
+    /// Names `self.0` for every head and records which of workers 0 and 1 the head may use,
+    /// and whether the host refuses worker 1 for load.
+    struct EligibilityGate(
+        WorkerWithDpRank,
+        parking_lot::Mutex<Vec<(bool, bool, bool)>>,
+    );
 
     impl DispatchGate for EligibilityGate {
         fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
             self.1.lock().push((
                 head.is_eligible(WorkerWithDpRank::new(0, 0)),
                 head.is_eligible(WorkerWithDpRank::new(1, 0)),
+                head.is_overloaded(WorkerWithDpRank::new(1, 0)),
             ));
             DispatchDecision::go(Some(self.0))
         }
@@ -3478,10 +3496,10 @@ mod tests {
         request.allowed_worker_ids = Some(HashSet::from([1]));
         prepared_queue.queue.enqueue(request).await;
         assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
-        assert_eq!(gate.1.lock().last(), Some(&(false, true)));
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false)));
 
-        // The gate's target is overloaded. Selection would pick worker 0, whose room the gate
-        // did not check, so the head waits.
+        // The gate's target is overloaded, and the gate is told so. Selection would pick
+        // worker 0, whose room the gate did not check, so the head waits.
         *prepared_queue.overloaded.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
         let (request, mut rx) = make_request("waits", 16);
         prepared_queue.queue.enqueue(request).await;
@@ -3490,7 +3508,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(prepared_queue.queue.pending_count(), 1);
-        assert_eq!(gate.1.lock().last(), Some(&(true, true)));
+        assert_eq!(gate.1.lock().last(), Some(&(true, true, true)));
     }
 
     /// A gate that holds every head without a deadline and counts how often it is asked.
@@ -3561,6 +3579,7 @@ mod tests {
                 &self,
                 _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+                _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 let fits = self.open.load(Ordering::Relaxed)
@@ -3623,6 +3642,7 @@ mod tests {
                 &self,
                 is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+                _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
                 _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 let lane = LaneKey::new("session");

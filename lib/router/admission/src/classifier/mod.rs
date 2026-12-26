@@ -402,6 +402,7 @@ pub struct DispatchHead<'a> {
     policy_class: &'a str,
     queued_at: Instant,
     eligible: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
+    overloaded: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
 }
 
 impl std::fmt::Debug for DispatchHead<'_> {
@@ -439,18 +440,22 @@ impl<'a> DispatchHead<'a> {
             policy_class,
             queued_at,
             eligible: None,
+            overloaded: None,
         }
     }
 
-    /// The same head, eligible only on the ranks `is_eligible` accepts. The router sets it from
-    /// the request's allow-list, routing constraints and the available workers; a plugin's
-    /// tests set it to stand in for those.
+    /// The same head, eligible only on the ranks `is_eligible` accepts, and refused for load
+    /// on the ranks `is_overloaded` accepts. The router sets both from the request's
+    /// allow-list, routing constraints, the available workers and the host's load view; a
+    /// plugin's tests set them to stand in for those.
     pub fn with_eligibility(
         self,
         is_eligible: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
+        is_overloaded: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
     ) -> Self {
         Self {
             eligible: Some(is_eligible),
+            overloaded: Some(is_overloaded),
             ..self
         }
     }
@@ -465,6 +470,7 @@ impl<'a> DispatchHead<'a> {
             policy_class,
             queued_at,
             eligible: None,
+            overloaded: None,
         }
     }
 
@@ -492,6 +498,16 @@ impl<'a> DispatchHead<'a> {
     /// A `Go` target the head may not use is not dispatched.
     pub fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
         self.eligible.is_none_or(|is_eligible| is_eligible(worker))
+    }
+
+    /// Whether the router refuses `worker` as this head's `Go` target for load right now: the
+    /// worker is overloaded or past the reject thresholds. The head then waits for that rank.
+    /// A gate that dispatches without a room check, such as a forced dispatch, should name a
+    /// rank that is not refused when the head has one. Meaningful only for a rank
+    /// [`Self::is_eligible`] accepts.
+    pub fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+        self.overloaded
+            .is_some_and(|is_overloaded| is_overloaded(worker))
     }
 }
 
@@ -579,11 +595,13 @@ pub trait DispatchGate: Send + Sync + 'static {
     ///
     /// `is_eligible(key, request_id, worker)` answers [`DispatchHead::is_eligible`] for the
     /// lane head `request_id`, and is `false` for a request that does not head that lane.
-    /// The host does not accept a target the head may not use.
+    /// The host does not accept a target the head may not use. `is_overloaded(key,
+    /// request_id, worker)` answers [`DispatchHead::is_overloaded`] the same way.
     fn prepare(
         &self,
         _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
         _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+        _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
         _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
     }
